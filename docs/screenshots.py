@@ -8,14 +8,14 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent))
-import notify  # noqa: E402
+from glassnotify.testing import G, patch  # noqa: E402
 from PySide6.QtCore import QBuffer, QPointF, QRect, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPixmap, QRadialGradient  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication([])
-notify.save = lambda cfg: None
-CFG = {**notify.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "seen_apps": {}, "sound": "",
+patch("save", lambda cfg: None)
+CFG = {**G.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "seen_apps": {}, "sound": "",
        "live_glass": False, "click_shield": False, "light_follow": False}
 
 
@@ -65,34 +65,34 @@ def album_art():
 
 def backdrop_for(widget_rect, wall):
     """What a banner or island would see behind it: the wallpaper, blurred, with the glass margin."""
-    L = notify.LENS
-    return notify.blur(wall.copy(widget_rect.adjusted(-L, -L, L, L)), CFG["blur"])
+    L = G.LENS
+    return G.blur(wall.copy(widget_rect.adjusted(-L, -L, L, L)), CFG["blur"])
 
 
 def banners(path):
     wall = wallpaper(520, 560)
     cover = album_art()
-    theme = notify.media_theme(notify.palette(cover))
+    theme = G.media_theme(G.palette(cover))
     items = [
-        notify.note("Music", ["Golden Hour", "Nova Lane · Midnight Drive"], image=cover, theme=theme, media=True,
+        G.note("Music", ["Golden Hour", "Nova Lane · Midnight Drive"], image=cover, theme=theme, media=True,
                     actions=[{"label": n, "kind": "media", "args": a} for n, a in (("prev", "prev"), ("pause", "toggle"), ("next", "next"))]),
-        notify.note("Chat", ["Maya Chen", "Are we still on for the design review at 3?"], subtitle="Design Team", count=3),
-        notify.note("Files", ["Downloading"], progress={"value": 0.42, "title": "design-review.pdf", "status": "Downloading", "label": "42%"}),
-        notify.note("Mail", ["Alex Rivera", "Your flight to Lisbon is confirmed."],
+        G.note("Chat", ["Maya Chen", "Are we still on for the design review at 3?"], subtitle="Design Team", count=3),
+        G.note("Files", ["Downloading"], progress={"value": 0.42, "title": "design-review.pdf", "status": "Downloading", "label": "42%"}),
+        G.note("Mail", ["Alex Rivera", "Your flight to Lisbon is confirmed."],
                     actions=[{"label": "Archive", "kind": "foreground", "args": ""}, {"label": "Mark as read", "kind": "foreground", "args": ""}]),
     ]
     out = QPixmap(wall)
     p = QPainter(out)
     y = 10
     for item in items:
-        g = notify.Glass(CFG, item)
+        g = G.Glass(CFG, item)
         g.setAttribute(Qt.WA_DontShowOnScreen)
         g.show()
         g.ticker.stop()
         w, h = g.card_size()
-        card = QRect(80, y + notify.SHADOW, w, h)
+        card = QRect(80, y + G.SHADOW, w, h)
         g.set_backdrop(backdrop_for(card, wall))
-        p.drawPixmap(80 - notify.SHADOW, y, g.grab())
+        p.drawPixmap(80 - G.SHADOW, y, g.grab())
         y += h + 14
     p.end()
     out.save(str(path))
@@ -115,7 +115,7 @@ def island(path):
 
     out = QPixmap(wall)
     for name, expanded in (("compact", False), ("expanded", True)):
-        isl = notify.Island({**CFG, "island": True}, FakeMedia())
+        isl = G.Island({**CFG, "island": True}, FakeMedia())
         isl.place = lambda: None  # stay off-screen positioning: we only render it
         isl.setAttribute(Qt.WA_DontShowOnScreen)
         if expanded:
@@ -140,7 +140,7 @@ def island(path):
 
 
 def settings(path):
-    w = notify.Settings(CFG, notify.Popups(CFG))
+    w = G.Settings(CFG, G.Popups(CFG))
     w.resize(960, 780)
     w.show()
     w.nav.setCurrentRow(2)

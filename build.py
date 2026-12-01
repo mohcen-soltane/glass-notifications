@@ -3,7 +3,7 @@
 python build.py --update-source "\\\\server\\share\\Glass Notifications" --notes "What's new"
     bakes the update folder into the app, so installed copies find updates without any setup.
 
-To publish an update: raise VERSION in notify.py, build, then copy latest.json and the Setup .exe into that folder.
+To publish an update: raise VERSION in glassnotify/config.py, build, then copy latest.json and the Setup .exe into that folder.
 Needs: pip install pyinstaller, and Inno Setup 6 (winget install JRSoftware.InnoSetup).
 """
 import argparse
@@ -36,11 +36,12 @@ def main():
 
     from PySide6.QtWidgets import QApplication
     sys.path.insert(0, str(HERE))
-    import notify
+    from glassnotify.config import VERSION
+    from glassnotify.ui.common import app_icon
 
     app = QApplication([])  # noqa: F841  (needed to draw the icon)
     BUILD.mkdir(exist_ok=True)
-    notify.app_icon(256).pixmap(256).save(str(BUILD / "icon.ico"))
+    app_icon(256).pixmap(256).save(str(BUILD / "icon.ico"))
 
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--windowed", "--name", "GlassNotifications",
                     "--icon", str(BUILD / "icon.ico"), "--collect-all", "winrt",
@@ -54,10 +55,10 @@ def main():
         source_file.unlink()
     (app_dir / "THIRD-PARTY-NOTICES.txt").write_bytes((HERE / "THIRD-PARTY-NOTICES.txt").read_bytes())
     subprocess.run([app_dir / "GlassNotifications.exe", "--test"], check=True)  # the frozen app must pass its self-check
-    subprocess.run([iscc(), f"/DAppVersion={notify.VERSION}", str(HERE / "installer.iss")], check=True)
+    subprocess.run([iscc(), f"/DAppVersion={VERSION}", str(HERE / "installer.iss")], check=True)
 
-    setup = DIST / f"GlassNotifications-Setup-{notify.VERSION}.exe"
-    info = {"version": notify.VERSION, "installer": setup.name,
+    setup = DIST / f"GlassNotifications-Setup-{VERSION}.exe"
+    info = {"version": VERSION, "installer": setup.name,
             "sha256": hashlib.sha256(setup.read_bytes()).hexdigest(), "notes": args.notes}
     (DIST / "latest.json").write_text(json.dumps(info, indent=2))
     print("Installer:", setup)

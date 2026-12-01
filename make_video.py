@@ -21,7 +21,7 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF, QRadialGradient
 from PySide6.QtWidgets import QApplication, QWidget
 
-import notify
+from glassnotify.testing import G, patch  # noqa: E402
 
 W, H, FPS = 1920, 1080, 30
 LENGTH = 43.5  # in scene time; every scene time below is in these units
@@ -42,11 +42,11 @@ LINES = [  # (scene time, text)
     (37.1, "Glass Notifications. Starts with Windows, works on any monitor, and makes your desktop look expensive. Get it now!"),
 ]
 POPS, CLICKS = [5.0, 6.3, 7.6, 32.2], [33.9]  # scene times of banner arrivals and the click
-notify.save = lambda cfg: None  # the settings window must not touch the real config
-CFG = {**notify.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "light_follow": False, "sound": "",
+patch("save", lambda cfg: None)  # the settings window must not touch the real config
+CFG = {**G.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "light_follow": False, "sound": "",
        "live_glass": False, "click_shield": False,
        "width": 440, "padding": 16, "title_size": 13, "text_size": 12, "app_size": 10}
-SLACK = next((a for a in notify.known_apps() if "slack" in a.lower()), "")
+SLACK = next((a for a in G.known_apps() if "slack" in a.lower()), "")
 
 
 def clamp(x, lo=0.0, hi=1.0):
@@ -102,7 +102,7 @@ def wallpaper(t, stripes=False):
 
 
 def banner(app, texts, aumid="", cfg=CFG, **more):
-    g = notify.Glass(cfg, notify.note(app, texts, aumid, **more))
+    g = G.Glass(cfg, G.note(app, texts, aumid, **more))
     g.setAttribute(Qt.WA_DontShowOnScreen)
     g.show()
     g.ticker.stop()  # the video drives the light and position itself
@@ -111,10 +111,10 @@ def banner(app, texts, aumid="", cfg=CFG, **more):
 
 def draw_banner(p, g, wall, x, y, opacity=1.0, light=120.0, scale=1.0):
     """Paint banner g with its card's top-left at frame position x, y."""
-    s, lens, margin = notify.SHADOW, notify.LENS, 50
+    s, lens, margin = G.SHADOW, G.LENS, 50
     w, h = g.width() - 2 * s, g.height() - 2 * s
     crop = wall.copy(round(x) + PAD - lens - margin, round(y) + PAD - lens - margin, w + 2 * (lens + margin), h + 2 * (lens + margin))
-    g.set_backdrop(notify.blur(crop, g.cfg["blur"]).copy(margin, margin, w + 2 * lens, h + 2 * lens))
+    g.set_backdrop(G.blur(crop, g.cfg["blur"]).copy(margin, margin, w + 2 * lens, h + 2 * lens))
     g.light = light
     p.save()
     p.setOpacity(opacity)
@@ -163,19 +163,19 @@ class Video:
         self.stack = [banner("Slack", ["Maya Chen", "Are we still on for the design review at 3?"], SLACK),
                       banner("Google Chrome", ["Gmail · Alex Rivera", "Your flight to Lisbon is confirmed. Booking LX-2041"], "Chrome"),
                       banner("Discord", ["#general", "Sam: who's up for a game tonight?"], "com.squirrel.Discord.Discord")]
-        self.icon = notify.app_icon(256).pixmap(256)
+        self.icon = G.app_icon(256).pixmap(256)
         self.settings = self.settings_shots()
 
     def settings_shots(self):
-        cfg = {**notify.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "light_follow": False, "sound": ""}
-        win = notify.Settings(cfg, notify.Popups(cfg))
+        cfg = {**G.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "light_follow": False, "sound": ""}
+        win = G.Settings(cfg, G.Popups(cfg))
         win.setAttribute(Qt.WA_DontShowOnScreen)
         win.resize(1180, 820)
         win.show()
         win.nav.setCurrentRow(1)
         shots = []
         for name in ["Liquid Glass", "Frosted blue", "Sunset", "Liquid Glass (light)"]:
-            win.apply({k: notify.DEFAULTS[k] for k in notify.LOOK_KEYS} | notify.THEMES[name])
+            win.apply({k: G.DEFAULTS[k] for k in G.LOOK_KEYS} | G.THEMES[name])
             win.preview.card.light = 135
             QApplication.processEvents()
             shots.append(win.grab())
@@ -226,8 +226,8 @@ class Video:
         for k, g in enumerate(self.stack):
             if t < starts[k]:
                 continue
-            w, h = g.width() - 2 * notify.SHADOW, g.height() - 2 * notify.SHADOW
-            pushed = sum((self.stack[j].height() - 2 * notify.SHADOW + gap) * ease((t - starts[j]) / 0.45)
+            w, h = g.width() - 2 * G.SHADOW, g.height() - 2 * G.SHADOW
+            pushed = sum((self.stack[j].height() - 2 * G.SHADOW + gap) * ease((t - starts[j]) / 0.45)
                          for j in range(k + 1, len(starts)) if t >= starts[j])
             drop = -50 * (1 - spring((t - starts[k]) / 0.6))
             draw_banner(p, g, wall, right - w, top + pushed + drop, clamp((t - starts[k]) / 0.2) * out, 120 + 25 * math.sin(t))
@@ -235,7 +235,7 @@ class Video:
 
     def light(self, p, t, wall):
         g = self.lens
-        w, h = g.width() - 2 * notify.SHADOW, g.height() - 2 * notify.SHADOW
+        w, h = g.width() - 2 * G.SHADOW, g.height() - 2 * G.SHADOW
         x, y = W / 2 - w / 2, H / 2 - h / 2 - 60
         zoom = 1 + 1.3 * ease((t - 15.8) / 0.9) - 1.3 * ease((t - 18.2) / 0.6)
         angle = (t - 12.4) * 1.6
@@ -325,7 +325,7 @@ class Video:
 
     def click(self, p, t, wall):
         g = self.slack
-        w, h = g.width() - 2 * notify.SHADOW, g.height() - 2 * notify.SHADOW
+        w, h = g.width() - 2 * G.SHADOW, g.height() - 2 * G.SHADOW
         bx, by = W - 48 - w, 48
         pressed = 33.9 <= t < 34.1
         gone = ease((t - 34.1) / 0.3)
@@ -408,7 +408,7 @@ class Video:
         p.drawRoundedRect(pill, 38, 38)
         p.setPen(QColor("white"))
         p.setFont(font(28, QFont.DemiBold))
-        p.drawText(pill, Qt.AlignCenter, f"GlassNotifications-Setup-{notify.VERSION}.exe")
+        p.drawText(pill, Qt.AlignCenter, f"GlassNotifications-Setup-{G.VERSION}.exe")
         p.setOpacity(1)
 
 
