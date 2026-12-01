@@ -1,10 +1,11 @@
 """Glass optics and image math: blur, refraction (ported from quickLiquid), springs, contrast, captures."""
 import hashlib
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
-from PySide6.QtCore import QRect, QRectF, Qt
+from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene
 
 
 def place(work, w, h, position, margin, offset):
@@ -50,27 +51,48 @@ def scrim_for(backdrop, cfg):
 
 
 
-def average(pix):
-    return QColor(pix.toImage().scaled(1, 1, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).pixel(0, 0))
+def average(img):
+    """The mean colour of a QImage or QPixmap."""
+    if isinstance(img, QPixmap):
+        img = img.toImage()
+    return QColor(img.scaled(1, 1, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).pixel(0, 0))
 
+
+def box_blur(a, r, axis):
+    """Running mean of width 2r+1 along an axis, edges held (cumulative sums: cost doesn't grow with r)."""
+    if r < 1:
+        return a
+    pad = [(0, 0)] * a.ndim
+    pad[axis] = (r + 1, r)
+    c = np.cumsum(np.pad(a, pad, mode="edge"), axis=axis, dtype=np.float32)
+    n = c.shape[axis]
+    return (np.take(c, np.arange(2 * r + 1, n), axis=axis) - np.take(c, np.arange(0, n - 2 * r - 1), axis=axis)) / (2 * r + 1)
+
+
+def blur_image(img, radius):
+    """Gaussian-like blur (three box passes) of a QImage, worked at reduced size: a big blur doesn't need full detail.
+    Pure numpy and QImage, so it runs fine on a worker thread."""
+    w, h = img.width(), img.height()
+    if radius <= 0 or w < 2 or h < 2:
+        return img.convertToFormat(QImage.Format_RGB32)
+    f = max(1, int(radius / 5))
+    small = img.convertToFormat(QImage.Format_RGB32).scaled(max(1, w // f), max(1, h // f), Qt.IgnoreAspectRatio,
+                                                            Qt.SmoothTransformation)
+    a = np.frombuffer(small.constBits(), np.uint8).reshape(small.height(), small.bytesPerLine() // 4, 4)
+    a = a[:, :small.width()].astype(np.float32)
+    sigma = radius / 2.0 / f  # Qt's blur radius is about two standard deviations
+    r = max(1, int(round(math.sqrt(4 * sigma * sigma + 1) / 2)))  # three boxes of width 2r+1 match that sigma
+    for _ in range(3):
+        a = box_blur(box_blur(a, r, 0), r, 1)
+    out = np.ascontiguousarray(np.clip(a, 0, 255).astype(np.uint8))
+    out[..., 3] = 255
+    small = QImage(out.data, out.shape[1], out.shape[0], out.shape[1] * 4, QImage.Format_RGB32).copy()
+    return small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
 
 
 def blur(pix, radius):
-    if not radius:
-        return pix
-    item = QGraphicsPixmapItem(pix)
-    fx = QGraphicsBlurEffect()
-    fx.setBlurRadius(radius)
-    fx.setBlurHints(QGraphicsBlurEffect.QualityHint)
-    item.setGraphicsEffect(fx)
-    scene = QGraphicsScene()
-    scene.addItem(item)
-    out = pix.copy()  # sharp copy underneath fills the blur's see-through edges
-    p = QPainter(out)
-    scene.render(p, QRectF(out.rect()), QRectF(pix.rect()))
-    p.end()
-    return out
-
+    """blur_image for QPixmaps (UI thread)."""
+    return QPixmap.fromImage(blur_image(pix.toImage(), radius)) if radius else pix
 
 
 LENS = 18  # px band along the banner edge where the glass bends what's behind it (also the backdrop padding)
@@ -114,8 +136,10 @@ def refraction_profile(thickness, bezel, ior):
 
 def lens_map(w, h, radius, bezel, thickness=20.0, ior=1.5):
     """Per-pixel bend (dx, dy, pointing inward, peak 1) and rim weight for a rounded-rectangle lens of w x h px."""
-    key = (w, h, round(radius, 1), round(bezel, 1))
-    if key not in LENS_MAPS:
+    key = (w, h, round(radius, 1), round(bezel, 1), thickness, ior)
+    with CACHE_LOCK:
+        hit = LENS_MAPS.get(key)
+    if hit is None:
         radius = min(radius, w / 2, h / 2)
         bezel = max(0.5, min(bezel, w / 2, h / 2))
         profile = refraction_profile(thickness, bezel, ior)
@@ -135,25 +159,28 @@ def lens_map(w, h, radius, bezel, thickness=20.0, ior=1.5):
         sx = np.where(x < w / 2, 1.0, -1.0)[None, :]  # mirror the top-left quadrant into the other three
         sy = np.where(y < h / 2, 1.0, -1.0)[:, None]
         rim = np.clip(1 - dist / bezel, 0, 1) ** 3
-        if len(LENS_MAPS) > 16:
-            LENS_MAPS.clear()
-        LENS_MAPS[key] = ((nx * sx * bend).astype(np.float32), (ny * sy * bend).astype(np.float32), rim.astype(np.float32))
-    return LENS_MAPS[key]
+        hit = ((nx * sx * bend).astype(np.float32), (ny * sy * bend).astype(np.float32), rim.astype(np.float32))
+        with CACHE_LOCK:
+            while len(LENS_MAPS) >= 24:  # oldest first
+                LENS_MAPS.pop(next(iter(LENS_MAPS)))
+            LENS_MAPS[key] = hit
+    return hit
 
 
 
 def refract(bg, w, h, cfg):
     """The glass itself: the blurred backdrop bent through the lens, split slightly by colour at the rim,
-    saturated, and brightened where the rim catches light. bg covers the w x h card plus LENS px on every side."""
+    saturated, and brightened where the rim catches light. bg (QImage or QPixmap) covers the w x h card plus LENS px
+    on every side."""
     k = bg.width() / (w + 2 * LENS)
     W, H, pad = max(1, round(w * k)), max(1, round(h * k)), round(LENS * k)
-    img = bg.toImage().convertToFormat(QImage.Format_RGB32)
+    img = (bg.toImage() if isinstance(bg, QPixmap) else bg).convertToFormat(QImage.Format_RGB32)
     src = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), img.bytesPerLine() // 4, 4)[:, :img.width()]
     radius = min(cfg["corner_radius"], h / 2) * k
     dx, dy, rim = lens_map(W, H, radius, min(30, h / 2) * k)
     strength = cfg["refraction"] / 100 * 30 * k  # px of bend at the strongest point of the rim
     chroma = cfg["chroma"] / 100
-    ys, xs = np.mgrid[0:H, 0:W]
+    ys, xs = grid(H, W)
     out = np.empty((H, W, 4), np.uint8)
     scales = ((2, 1 - 0.10 * chroma), (1, 1.0), (0, 1 + 0.14 * chroma)) if chroma > 0.01 else ((slice(0, 3), 1.0),)
     for channel, scale in scales:  # red bends least, blue most: the faint rainbow edge of real glass
@@ -168,6 +195,23 @@ def refract(bg, w, h, cfg):
     out[..., 3] = 255
     return QImage(out.data, W, H, W * 4, QImage.Format_RGB32).copy()
 
+
+
+GRIDS = {}
+
+
+CACHE_LOCK = threading.Lock()  # the UI thread and the glass worker share these caches
+
+
+def grid(h, w):
+    """Pixel coordinates for an h x w image (reused: banners keep their size)."""
+    with CACHE_LOCK:
+        hit = GRIDS.get((h, w))
+        if hit is None:
+            if len(GRIDS) > 12:
+                GRIDS.pop(next(iter(GRIDS)))
+            hit = GRIDS[(h, w)] = np.mgrid[0:h, 0:w]
+    return hit
 
 
 def spring_curve(stiffness=250, damping=15, mass=1.0, steps=30):
@@ -194,6 +238,8 @@ def backdrop(screen, radius):
     """Blurred screenshot of a whole monitor, padded by LENS so edge refraction can look past the screen edge."""
     pix = screen.grabWindow(0)
     pix.setDevicePixelRatio(1)
+    if pix.isNull():
+        return None
     k = pix.width() / screen.geometry().width()
     pad = round(LENS * k)
     out = QPixmap(pix.width() + 2 * pad, pix.height() + 2 * pad)
@@ -204,10 +250,10 @@ def backdrop(screen, radius):
     return blur(out, radius * k)
 
 
-
-def region_backdrop(screen, x, y, w, h, radius, previous=None):
-    """Live blurred capture around a card at x, y (w x h, screen coordinates), with LENS px extra on every side.
-    Returns (pixmap, fingerprint); pixmap is None when the area looks the same as `previous` (skips the blur)."""
+def capture(screen, x, y, w, h, radius, previous=None):
+    """Screenshot around a card at x, y (w x h, logical screen coordinates), with room for the blur and the lens.
+    UI thread only, and cheap: the blur happens in make_glass. Returns (raw, fingerprint); raw is None when the
+    area looks the same as `previous`, or can't be captured."""
     m = LENS + round(radius) * 2  # the blur needs room around the card or it fades at the edges
     g = screen.geometry()
     want = QRect(x - m, y - m, w + 2 * m, h + 2 * m)
@@ -215,16 +261,41 @@ def region_backdrop(screen, x, y, w, h, radius, previous=None):
     if got.isEmpty():
         return None, previous
     pix = screen.grabWindow(0, got.x() - g.x(), got.y() - g.y(), got.width(), got.height())
-    pix.setDevicePixelRatio(1)
-    tiny = pix.toImage().scaled(32, 12, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    if pix.isNull() or pix.width() < 2:
+        return None, previous
+    img = pix.toImage()
+    img.setDevicePixelRatio(1)  # we work in physical pixels; a 125 % scale would otherwise shrink it when painted
+    tiny = img.scaled(32, 12, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
     fingerprint = hashlib.md5(bytes(tiny.constBits())).digest()
     if fingerprint == previous:
         return None, previous
-    k = pix.width() / got.width()
-    full = QPixmap(round(want.width() * k), round(want.height() * k))
+    k = img.width() / got.width()
+    full = QImage(round(want.width() * k), round(want.height() * k), QImage.Format_RGB32)
     p = QPainter(full)
-    p.drawPixmap(full.rect(), pix)  # stretched copy stands in for anything past the screen edge
-    p.drawPixmap(round((got.x() - want.x()) * k), round((got.y() - want.y()) * k), pix)
+    p.drawImage(full.rect(), img)  # stretched copy stands in for anything past the screen edge
+    p.drawImage(round((got.x() - want.x()) * k), round((got.y() - want.y()) * k), img)
     p.end()
-    c = round((m - LENS) * k)
-    return blur(full, radius * k).copy(c, c, round((w + 2 * LENS) * k), round((h + 2 * LENS) * k)), fingerprint
+    return {"image": full, "scale": k, "margin": m, "w": w, "h": h, "radius": radius}, fingerprint
+
+
+def make_glass(raw, cfg, refraction=True):
+    """Worker-thread half of live glass: blur the capture, cut out the card plus LENS, bend it through the lens.
+    Returns (bent glass QImage or None, blurred backdrop QImage, mean colour)."""
+    k, w, h = raw["scale"], raw["w"], raw["h"]
+    blurred = blur_image(raw["image"], raw["radius"] * k)
+    c = round((raw["margin"] - LENS) * k)
+    bg = blurred.copy(c, c, round((w + 2 * LENS) * k), round((h + 2 * LENS) * k))
+    return (refract(bg, w, h, cfg) if refraction else None), bg, average(bg)
+
+
+def region_backdrop(screen, x, y, w, h, radius, previous=None):
+    """capture() + blur in one go, on the UI thread: (blurred QImage of the card plus LENS, fingerprint)."""
+    raw, fingerprint = capture(screen, x, y, w, h, radius, previous)
+    if raw is None:
+        return None, fingerprint
+    return make_glass(raw, {}, refraction=False)[1], fingerprint
+
+
+WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="glass")  # blur + refraction off the UI thread
+
+

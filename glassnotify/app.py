@@ -5,7 +5,7 @@ from .media import Media, cover_and_theme
 from .system import (
     RUN_NAME, START_APPS, activate, claim_instance_lock, find_activators, hide_banners, in_background, known_apps, open_app, remove_original, restore_banners, set_startup, startup_is_mine,
 )
-from .toasts import note, watch
+from .toasts import note, request_access, watch
 from .ui.banner import Popups
 from .ui.common import STYLE, app_icon, tray_icon
 from .ui.history import History, HistoryPanel
@@ -20,6 +20,7 @@ import queue
 import sys
 import threading
 import time
+from pathlib import Path
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtCore import QAbstractNativeEventFilter, QTimer
 from PySide6.QtGui import QAction
@@ -67,23 +68,30 @@ def start_log():
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    hello = QLocalSocket()
-    hello.connectToServer(RUN_NAME)
-    if hello.waitForConnected(300):  # already running: ask that copy to show its window instead
+    if not claim_instance_lock():  # already running: ask that copy to show its window, then step aside
+        for _ in range(20):  # it may still be starting up
+            hello = QLocalSocket()
+            hello.connectToServer(RUN_NAME)
+            if hello.waitForConnected(250):
+                return
+            time.sleep(0.25)
         return
     start_log()
-    claim_instance_lock()
     app.setWindowIcon(app_icon())
     cfg = load()
-    if cfg["enabled"]:
+    can_read = request_access()
+    if cfg["enabled"] and can_read:
         hide_banners(cfg, known_apps())
     else:
-        restore_banners(cfg)  # undo leftovers if we crashed while enabled
+        restore_banners(cfg)  # no access, or turned off: Windows shows its own banners (also undoes a crash)
+        if not can_read:
+            logging.warning("no access to notifications: Windows keeps showing its own banners")
     if startup_is_mine():
         set_startup(True)  # keep the saved path current if this folder moved (never take over the other copy's entry)
     history = History()
     popups = Popups(cfg)
     popups.on_open = history.remove
+    popups.allowed = lambda item: cfg["enabled"] and not is_quiet(cfg, item)  # rules may change while one is held
     updater = Updater(cfg, popups)
     settings = Settings(cfg, popups, updater)
     duplicates = Duplicates()
@@ -112,6 +120,7 @@ def main():
     ] if item["aumid"] else []
 
     panel = HistoryPanel(cfg, history, open_item)
+    history.watching = panel.isVisible  # arrivals while you're reading the panel aren't "new"
     app.island = Island(cfg, media, open_settings=lambda: open_settings())  # kept on the app so it lives as long
     native = Hotkey(panel.toggle, on_sign_out=lambda: restore_banners(cfg))
     app.installNativeEventFilter(native)
@@ -123,10 +132,24 @@ def main():
 
     app.aboutToQuit.connect(lambda: (restore_banners(cfg), logging.info("quit")))  # never leave banners hidden (saves too)
     app.screenRemoved.connect(popups.screen_removed)
+    app.screenRemoved.connect(app.island.screen_removed)
+
+    def prewarm():  # banner windows made ahead of time, one per step, so no notification waits for one
+        if popups.prewarm():
+            QTimer.singleShot(300, prewarm)
+    QTimer.singleShot(2500, prewarm)
     server = QLocalServer(app)
     QLocalServer.removeServer(RUN_NAME)
-    server.listen(RUN_NAME)
-    server.newConnection.connect(lambda: (server.nextPendingConnection(), open_settings()))
+    if not server.listen(RUN_NAME):
+        logging.warning("can't listen for other copies: %s", server.errorString())
+
+    def wake():
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.disconnected.connect(conn.deleteLater)
+            conn.disconnectFromServer()
+        open_settings()
+    server.newConnection.connect(wake)
 
     tray = QSystemTrayIcon(tray_icon(0), app)
     menu = QMenu()
@@ -162,7 +185,11 @@ def main():
 
     threading.Thread(target=find_activators, daemon=True).start()
     q = queue.Queue()
-    threading.Thread(target=watch, args=(q, 0.25), daemon=True).start()
+    if can_read:
+        threading.Thread(target=watch, args=(q, 0.25), daemon=True).start()
+    else:  # say so where it's noticed, and how to fix it
+        QTimer.singleShot(1500, lambda: popups.show(note("Glass Notifications", [
+            "Can't read notifications", "Allow it in Windows Settings > Privacy > Notifications, then restart the app."])))
     hidden_start_apps = False
     tagged = {}  # (app, tag, group) -> latest item, to treat re-sent notifications as updates
     song = {"key": None, "since": 0.0}
@@ -175,7 +202,7 @@ def main():
                      state["can"]["toggle"]), ("next", "next", state["can"]["next"])) if ok]
         item = note(state["app"], [state["title"], " · ".join(v for v in (state["artist"], state["album"]) if v)],
                     state["aumid"], image=cover if cover is not None else "", theme=theme if cfg["media_theme"] else {},
-                    media=True, actions=controls)
+                    media=True, actions=controls, player={"source": state["source"]})
         popups.show(item, sound=False, action=lambda: state["aumid"] and open_app(state["aumid"]))
 
     def follow_media():
@@ -191,7 +218,11 @@ def main():
         """The player's own "now playing" notification, which the island or song banner already shows."""
         if not (cfg["island"] or cfg["media_banner"]) or not song["key"] or time.time() - song["since"] > 15:
             return False
-        return any(song["title"] in t.lower() for t in item["texts"])
+        state = media.state or {}
+        player = (state.get("aumid") or "").lower(), Path(state.get("source") or "x").stem.lower()
+        sender = item["aumid"].lower()
+        from_player = bool(sender) and (sender == player[0] or player[1] in sender)
+        return from_player and any(song["title"] in t.lower() for t in item["texts"])
 
     def count_app(item):
         info = cfg["seen_apps"].setdefault(item["aumid"], {"name": item["app"], "count": 0, "last": 0})
@@ -211,7 +242,7 @@ def main():
         follow_media()
         while not q.empty():
             item = q.get()
-            if not cfg["enabled"] or duplicates.seen(item) or media_echo(item):
+            if not cfg["enabled"] or media_echo(item) or (not item["tag"] and not item["progress"] and duplicates.seen(item)):
                 continue
             hide_banners(cfg, [item["aumid"]])  # catch apps that never notified before
             if item["aumid"]:

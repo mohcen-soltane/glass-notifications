@@ -48,11 +48,8 @@ def main():
                     "--distpath", str(DIST), "--workpath", str(BUILD / "pyinstaller"), "--specpath", str(BUILD),
                     str(HERE / "notify.py")], check=True)
     app_dir = DIST / "GlassNotifications"
-    source_file = app_dir / "update_source.txt"
-    if args.update_source:
-        source_file.write_text(args.update_source)
-    elif source_file.exists():
-        source_file.unlink()
+    # always shipped (empty = GitHub), so an upgrade never keeps an older copy's update address
+    (app_dir / "update_source.txt").write_text(args.update_source or "", encoding="utf-8")
     (app_dir / "THIRD-PARTY-NOTICES.txt").write_bytes((HERE / "THIRD-PARTY-NOTICES.txt").read_bytes())
     subprocess.run([app_dir / "GlassNotifications.exe", "--test"], check=True)  # the frozen app must pass its self-check
     subprocess.run([iscc(), f"/DAppVersion={VERSION}", str(HERE / "installer.iss")], check=True)

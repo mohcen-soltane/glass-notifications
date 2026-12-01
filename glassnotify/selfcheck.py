@@ -92,6 +92,59 @@ def test():
     assert is_quiet(quiet_cfg, note("x", [], "Muted")) and not is_quiet(quiet_cfg, note("y", [], "Other"))
     assert is_quiet({**quiet_cfg, "pause_until": time.time() + 60}, note("y", [], "Other"))
 
+    # 4.1 fixes stay fixed
+    from . import config, system
+    from .optics import blur_image
+    from .toasts import local_image
+    from .ui.history import History
+    real = system.get_banner, system.set_banner, system.save
+    registry, writes = {"Slack": 1, "Chrome": None}, []
+    system.get_banner, system.save = registry.get, lambda c: writes.append(("save", dict(c["banner_backup"])))
+    system.set_banner = lambda a, v: (writes.append((a, v)), registry.__setitem__(a, v))
+    try:
+        cfg = {"banner_backup": {}}
+        system.hide_banners(cfg, ["Slack", "Chrome", "slack", "Slack"])  # an app in both lists, in two spellings
+        assert cfg["banner_backup"] == {"Slack": 1, "Chrome": None}, "each original read once, never overwritten"
+        assert writes[0] == ("save", {"Slack": 1, "Chrome": None}), "originals saved before the first change"
+        registry["Chrome"] = 1  # the change to Chrome was lost (say, a crash right after saving)
+        system.hide_banners(cfg, ["Chrome"])
+        assert registry["Chrome"] == 0 and cfg["banner_backup"]["Chrome"] is None, "redone, original kept"
+    finally:
+        system.get_banner, system.set_banner, system.save = real
+    real_path = config.CONFIG
+    config.CONFIG = Path(tempfile.mkdtemp()) / "config.json"
+    try:
+        for junk in ("null", "[1, 2]", '{"look_version": 2, "width": "wide", "enabled": 1, "presets": {"x": 5, "y": {"tint": "#000", "banner_backup": {}}}}'):
+            config.CONFIG.write_text(junk)
+            got = load()
+            assert got["width"] == DEFAULTS["width"] and got["enabled"] is True, junk
+        assert got["presets"] == {"y": {"tint": "#000"}}, "presets keep only look settings"
+        config.CONFIG.write_text('{"look_version": 2, "pause_until": 1795000000.5, "max_visible": 3.0, "width": 380.6}')
+        got = load()
+        assert got["pause_until"] == 1795000000.5, "a pause survives a restart"
+        assert got["max_visible"] == 3 and isinstance(got["max_visible"], int) and got["width"] == 381
+    finally:
+        config.CONFIG = real_path
+    for link, ok in [("https://mail.google.com/", True), ("file:///C:/x.exe", False),
+                     ("shell:startup", False), ("ms-msdt:/id x", False), (r"C:\x.exe", False), ("txtfile:x", False)]:
+        assert system.safe_link(link) is ok, link
+    for src in (r"\\server\share\a.png", "file://server/share/a.png", "ms-appx:///a.png", "https://x/a.png",
+                r"\\?\C:\a.png"):
+        assert local_image(src) == "", src
+    outside = parse_toast('<toast><visual><binding template="ToastGeneric"><text>x</text></binding></visual><actions>'
+                          '<action content="pause" arguments="x" activationType="media"/></actions></toast>')
+    assert outside["actions"] == [], "only Windows' own button kinds come from outside"
+    history = History()
+    a, b = note("A", ["1"]), note("B", ["2"])
+    history.add(a)
+    history.mark_read()
+    history.add(b)
+    history.remove(b)
+    assert history.unread == 0, "removing the only new item leaves nothing unread"
+    gradient = QImage(64, 32, QImage.Format_RGB32)
+    gradient.fill(QColor("#336699"))
+    assert blur_image(gradient, 22).pixelColor(32, 16).name() == "#336699", "blurring a flat colour keeps it"
+
     app = QApplication.instance() or QApplication([])  # a real banner: catches a broken GPU / Qt bundle in the .exe
 
     prog = parse_toast(b'<toast><visual><binding template="ToastGeneric"><text>Copying</text>'
@@ -130,7 +183,7 @@ def test():
     while time.monotonic() < end:
         app.processEvents()
         time.sleep(0.02)
-    assert win.isVisible() and win.bg is not None
+    assert win.isVisible() and win.glass is not None, "the banner shows with its glass"
     print("live glass:", "on" if pop.live else "unavailable on this PC, using snapshot glass")
     pop.close(win)
     print("ok")

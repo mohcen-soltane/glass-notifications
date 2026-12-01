@@ -1,53 +1,96 @@
-"""Notification banners (Glass) and the stack that places them (Popups)."""
-from ..focus import pointer_state
-from ..media import GLYPH
-from ..optics import (
-    LENS, average, backdrop, clip_text, place, refract, region_backdrop, rounded, scrim_for, spring_curve,
-)
-from ..system import activate, busy_screen, in_background, mouse_down, play, reduced_motion, remove_original
-from ..toasts import STICKY, can_run, run_action
-from ..ui.common import Avatar, GpuDot, SHADOW, STYLE, icon_font, paint_flow, paint_layers, pick_screen
+"""Notification banners (Glass) and the stack that places them (Popups).
+
+Banner windows are reused: creating one costs 130-770 ms (its GPU surface, which live glass needs), showing a
+reused one costs ~10 ms. The heavy glass work (blur + refraction) runs on optics.WORKER, never on the UI thread
+after a banner's first frame.
+"""
 import ctypes
 import logging
 import math
 import time
+
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton, QToolButton, QVBoxLayout, QWidget
 
+from ..focus import pointer_state
+from ..media import GLYPH
+from ..optics import (LENS, WORKER, backdrop, capture, clip_text, make_glass, place, refract, rounded, scrim_for,
+                      spring_curve, average)
+from ..system import activate, busy_screen, in_background, mouse_down, play, reduced_motion, remove_original
+from ..toasts import STICKY, can_run, run_action
+from ..ui.common import Avatar, GpuDot, SHADOW, STYLE, icon_font, paint_flow, paint_layers, pick_screen
+
+# Motion, tuned to feel like iOS banners but quicker: about a third of a second, a hint of overshoot.
+ENTER = dict(stiffness=380, damping=28)  # ~0.36 s, ~4 % overshoot
+RESTACK = dict(stiffness=520, damping=42)  # ~0.25 s, settles without wobble
+ENTER_DROP, EXIT_DROP = 24, 16  # px a banner slides in from / out to
+FADE_IN_MS, FADE_OUT_MS, SEE_THROUGH_MS = 120, 140, 100
+REST_JITTER = 4  # px the mouse may drift while "resting" on a banner
+
 
 class Glass(QWidget):
-    def __init__(self, cfg, item, parent=None):
+    def __init__(self, cfg, item=None, parent=None):
         flags = Qt.Widget if parent else Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
         super().__init__(parent, flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setCursor(Qt.PointingHandCursor)
+        self.top_level = parent is None
+        self.on_close = self.on_button = None  # set once by Popups
+        self.timer = QTimer(self, singleShot=True)  # auto-dismiss, paused while hovered
+        self.ticker = QTimer(self, interval=33, timeout=self.tick)  # mouse, light and live glass
+        self.anims, self.done = {}, {}  # one reusable animation per property, and what to do when it finishes
+        self.private = False  # left out of screen captures (Windows agreed)
+        self.item, self.shield, self.closing, self.job = None, False, False, None  # empty until load()
+        if self.top_level and cfg["live_glass"]:
+            GpuDot(self)
+        self.root = QVBoxLayout(self)
+        self.root.setContentsMargins(SHADOW, SHADOW, SHADOW, SHADOW)
+        self.body = None
+        self.shadow = None  # cached drop shadow, per size
+        if item is not None:
+            self.load(cfg, item)
+
+    # --- content (rebuilt for each notification; the window itself is kept) -------------------------------------
+    def load(self, cfg, item):
         self.theme = item["theme"]  # media banners take their colours from the song's cover
         cfg = {**cfg, **self.theme}
         self.cfg, self.item, self.aumid = cfg, item, item["aumid"]
-        self.bg = self.glass = None
-        self.scrim, self.anims = (QColor("black"), 0), {}
-        self.hovered = self.pressed = self.closing = self.see_through = False
-        self.armed = True
-        self.rest_since = None  # when the mouse settled on the card
-        self.light = 120.0  # direction the light comes from, degrees counter-clockwise from 3 o'clock
-        self.on_close = self.action = self.on_button = None  # action: what a click does (None: open the original)
-        self.menu_items = []  # (text, callback) for the right-click menu
+        self.bg = self.glass = self.job = self.fingerprint = self.screen_ = None
+        self.target_corner = QPoint()
+        self.scrim = (QColor("black"), 0)
+        self.hovered = self.pressed = self.closing = self.see_through = self.live = False
+        self.armed, self.rest_since, self.rest_at, self.frames, self.light = True, None, None, 0, 120.0
+        self.action, self.menu_items = None, []
         self.nid, self.launch = item["nid"], item["launch"]  # the original toast, for clicking through to it
         self.sticky = item["scenario"] in STICKY
-        self.screen_, self.live, self.frames, self.fingerprint = None, False, 0, None
-        self.shield = cfg["click_shield"] and parent is None  # the settings preview always takes the mouse
-        self.timer = QTimer(self, singleShot=True)  # auto-dismiss, paused while hovered
-        self.ticker = QTimer(self, interval=33, timeout=self.tick)  # mouse, light and live glass, ~30 times a second
-        if parent is None and cfg["live_glass"]:
-            GpuDot(self)
+        self.shield = cfg["click_shield"] and self.top_level  # the settings preview always takes the mouse
+        for a in self.anims.values():
+            a.stop()
+        self.done.clear()
+        self.timer.stop()
+        self.timer.setInterval(0)
+        self.setWindowOpacity(1)
         texts = item["texts"] or [item["app"]]
         self.setAccessibleName(f"Notification from {item['app']}: " + ". ".join(texts))
-        self.setCursor(Qt.PointingHandCursor)
+        if self.body is not None:
+            self.root.removeWidget(self.body)
+            self.body.deleteLater()
+        self.body = self.build(cfg, item, texts)
+        self.root.addWidget(self.body)
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(16777215)  # a reused window: let it take the new content's height
+        self.setFixedWidth(cfg["width"] + 2 * SHADOW)
+        self.adjustSize()
+        self.shadow = None
 
-        p, s = cfg["padding"], SHADOW
-        row = QHBoxLayout(self)
-        row.setContentsMargins(s + p, s + p, s + p - 4, s + p)
+    def build(self, cfg, item, texts):
+        body = QWidget(self)
+        body.setAttribute(Qt.WA_TranslucentBackground)
+        p = cfg["padding"]
+        row = QHBoxLayout(body)
+        row.setContentsMargins(p, p, p - 4, p)
         row.setSpacing(12)
         row.addWidget(Avatar(item, cfg["accent"], round(cfg["title_size"] * 3.5)), 0, Qt.AlignTop)
         col = QVBoxLayout()
@@ -78,6 +121,7 @@ class Glass(QWidget):
             col.addLayout(head)
         for text in texts[1:4]:  # long messages are cut, like iOS: the full text is in the history panel
             col.addWidget(self.label(clip_text(text, 220), "text"))
+        self.progress = None
         if item["progress"]:
             self.progress = ProgressLine(item["progress"], cfg)
             col.addWidget(self.progress)
@@ -85,7 +129,7 @@ class Glass(QWidget):
             picture = Picture(item["hero"], cfg["width"] - 2 * p - round(cfg["title_size"] * 3.5) - 12)
             if picture.ok:
                 col.addWidget(picture)
-        buttons = [a for a in item["actions"] if can_run(item, a)]
+        buttons = [a for a in item["actions"] if can_run(item, a) and (a["kind"] != "media" or a["label"] in GLYPH)]
         if buttons:
             line = QHBoxLayout()
             line.setContentsMargins(0, 6, 0, 0)
@@ -105,8 +149,14 @@ class Glass(QWidget):
             line.addStretch()
             col.addLayout(line)
         row.addLayout(col, 1)
-        self.setFixedWidth(cfg["width"] + 2 * s)
-        self.adjustSize()
+        return body
+
+    def update_progress(self, item):
+        """A newer value for the same progress notification: just move the bar."""
+        self.item, self.nid, self.launch = item, item["nid"], item["launch"]
+        if self.progress is not None:
+            self.progress.progress = item["progress"]
+            self.progress.update()
 
     def label(self, text, kind):
         c = self.cfg
@@ -119,20 +169,46 @@ class Glass(QWidget):
                             f" font-size: {c[kind + '_size']}pt; font-weight: {weight};")
         return label
 
+    # --- glass -----------------------------------------------------------------------------------------------
     def set_backdrop(self, pix):
-        """pix: blurred background behind the card, with LENS px extra on every side."""
+        """Blurred background behind the card (QPixmap or QImage, with LENS px extra on every side): bend it now."""
         if pix is None:
             return
         self.bg = pix
         w, h = self.card_size()
-        self.glass = QPixmap.fromImage(refract(pix, w, h, self.cfg))
+        self.apply_glass(refract(pix, w, h, self.cfg), average(pix))
+
+    def apply_glass(self, glass, mean):
+        self.glass = QPixmap.fromImage(glass)
         if self.cfg["auto_contrast"]:
-            self.scrim = scrim_for(average(pix), self.cfg)
+            self.scrim = scrim_for(mean, self.cfg)
         self.update()
+
+    def refresh_live(self, force=False):
+        """Live glass: grab what's behind the card now (cheap), blur and bend it on the worker thread."""
+        if self.screen_ is None or (self.job is not None and not force):
+            return
+        corner = self.mapToGlobal(QPoint(SHADOW, SHADOW)) if self.isVisible() else self.target_corner
+        w, h = self.card_size()
+        raw, self.fingerprint = capture(self.screen_, corner.x(), corner.y(), w, h, self.cfg["blur"],
+                                        None if force else self.fingerprint)
+        if raw is not None:
+            self.job = WORKER.submit(make_glass, raw, dict(self.cfg))
+
+    def collect_glass(self):
+        if self.job is not None and self.job.done():
+            job, self.job = self.job, None
+            try:
+                glass, _, mean = job.result()
+            except Exception:
+                logging.exception("glass refresh failed")
+                return
+            self.apply_glass(glass, mean)
 
     def make_private(self):
         """Leave this banner out of screenshots and screen shares (WDA_EXCLUDEFROMCAPTURE). True if Windows agreed."""
-        return bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11))
+        self.private = bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11))
+        return self.private
 
     def set_click_through(self, on):
         hwnd = int(self.winId())
@@ -140,83 +216,122 @@ class Glass(QWidget):
         ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex | 0x20 if on else ex & ~0x20)  # WS_EX_TRANSPARENT
 
     def showEvent(self, event):
-        if self.shield:
-            self.armed = False
-            self.set_click_through(True)
-        self.ticker.start()
+        self.armed = not self.shield
+        self.set_click_through(self.shield)  # set both ways: a reused window may carry the last banner's state
+        if self.top_level and self.item is not None:
+            self.ticker.start()
         super().showEvent(event)
+
+    def hideEvent(self, event):
+        self.ticker.stop()  # pooled windows sleep
+        super().hideEvent(event)
 
     def card_size(self):
         return self.width() - 2 * SHADOW, self.height() - 2 * SHADOW
 
+    # --- motion ----------------------------------------------------------------------------------------------
     def move_to(self, x, y, screen, blurred, enter=False):
         """Place the card's top-left at x, y (screen coordinates). blurred: monitor snapshot, unused with live glass."""
         g, s = screen.geometry(), SHADOW
         w, h = self.card_size()
-        self.screen_ = screen
+        self.screen_, self.target_corner = screen, QPoint(x, y)
         if self.live:
-            self.set_backdrop(region_backdrop(screen, x, y, w, h, self.cfg["blur"])[0])
+            if enter or self.glass is None:  # grab now; the worker blurs and bends it while the banner fades in
+                raw, self.fingerprint = capture(screen, x, y, w, h, self.cfg["blur"])
+                if raw is not None:
+                    if self.job is not None:
+                        self.job.cancel()
+                    self.job = WORKER.submit(make_glass, raw, dict(self.cfg))
+                    QTimer.singleShot(20, self.collect_glass)  # sooner than the next tick
+            else:
+                self.fingerprint = None  # moving: look again once it settles
         elif blurred is not None:  # blurred is padded by LENS, so the padded crop starts right at the card's own offset
             k = blurred.width() / (g.width() + 2 * LENS)
             self.set_backdrop(blurred.copy(QRect(round((x - g.x()) * k), round((y - g.y()) * k),
                                                  round((w + 2 * LENS) * k), round((h + 2 * LENS) * k))))
         target = QPoint(x - s, y - s)
-        if reduced_motion():
+        running = self.moving()
+        if reduced_motion() or (not self.isVisible() and not enter):  # e.g. a hidden reused window taking over
+            if running:
+                self.anims[b"pos"].stop()
             self.move(target)
             self.setWindowOpacity(1)
-        elif enter:  # drops in on a real damped spring, like an iOS banner
-            self.move(target + QPoint(0, -40 if self.cfg["position"].startswith("top") else 40))
+        elif enter:  # drops in on a damped spring, like an iOS banner
+            self.move(target + QPoint(0, -ENTER_DROP if self.cfg["position"].startswith("top") else ENTER_DROP))
             self.setWindowOpacity(0)
-            self.animate(b"windowOpacity", 1, 180)
-            self.animate(b"pos", target, spring=True)
-        elif self.pos() != target:
-            self.animate(b"pos", target, spring=True, stiffness=400, damping=30)  # quickLiquid's "snappy"
+            self.animate(b"windowOpacity", 1, FADE_IN_MS)
+            self.animate(b"pos", target, spring=ENTER)
+        elif (self.anims[b"pos"].endValue() != target) if running else (self.pos() != target):
+            self.animate(b"pos", target, spring=RESTACK)
 
-    def animate(self, prop, end, ms=200, curve=QEasingCurve.OutCubic, done=None, spring=False, stiffness=250, damping=15):
-        if prop in self.anims:
-            self.anims[prop].stop()
-        a = QPropertyAnimation(self, prop, self)
+    def animate(self, prop, end, ms=200, curve=QEasingCurve.OutCubic, done=None, spring=None):
+        """Run (or retarget) this property's one animation. spring: dict(stiffness=..., damping=...)."""
+        a = self.anims.get(prop)
+        if a is None:
+            a = self.anims[prop] = QPropertyAnimation(self, prop, self)
+            a.finished.connect(lambda prop=prop: self.finished(prop))
+        a.stop()
+        a.setKeyValues([])
+        start = self.pos() if prop == b"pos" else self.windowOpacity()
+        a.setStartValue(start)
         a.setEndValue(end)
         if spring:
-            start = self.pos()
-            points, settle = spring_curve(stiffness, damping)
+            points, settle = spring_curve(**spring)
             a.setDuration(round(settle * 1000))
-            for i, t in enumerate(points):
+            a.setEasingCurve(QEasingCurve.Linear)
+            for i, t in enumerate(points[1:-1], 1):
                 a.setKeyValueAt(i / (len(points) - 1), QPoint(round(start.x() + (end.x() - start.x()) * t),
                                                                round(start.y() + (end.y() - start.y()) * t)))
         else:
             a.setDuration(ms)
             a.setEasingCurve(curve)
-        if done:
-            a.finished.connect(done)
-        self.anims[prop] = a
+        self.done[prop] = done
         a.start()
+
+    def finished(self, prop):
+        callback = self.done.pop(prop, None)
+        if callback:
+            callback()
+
+    def moving(self):
+        a = self.anims.get(b"pos")
+        return a is not None and a.state() == QPropertyAnimation.Running
 
     def fade_out(self, done):
         self.closing = True
         self.ticker.stop()
+        if self.job is not None:
+            self.job.cancel()
+            self.job = None
         if reduced_motion():
             done()
             return
-        away = QPoint(0, -24 if self.cfg["position"].startswith("top") else 24)
-        self.animate(b"pos", self.pos() + away, 200, QEasingCurve.InCubic)
-        self.animate(b"windowOpacity", 0, 200, QEasingCurve.InCubic, done)  # exits faster than it enters
+        away = QPoint(0, -EXIT_DROP if self.cfg["position"].startswith("top") else EXIT_DROP)
+        self.animate(b"pos", self.pos() + away, FADE_OUT_MS, QEasingCurve.InCubic)
+        self.animate(b"windowOpacity", 0, FADE_OUT_MS, QEasingCurve.InCubic, done)  # exits faster than it enters
 
+    # --- mouse -----------------------------------------------------------------------------------------------
     def tick(self):
         if self.closing or not self.isVisible():
             return
+        self.collect_glass()
         mouse = QCursor.pos()
         w, h = self.card_size()
         corner = self.mapToGlobal(QPoint(SHADOW, SHADOW))
         inside = QRect(corner.x(), corner.y(), w, h).contains(mouse)
         pressed = mouse_down()
         now = time.monotonic()
-        if not inside or pressed:
-            self.rest_since = now if inside else None  # a drag that ends here starts the rest timer at release
-        elif self.rest_since is None:
-            self.rest_since = now
+        held = pressed and self.armed and inside  # a press that started on the armed banner keeps it armed
+        drifted = self.rest_at is not None and (abs(mouse.x() - self.rest_at.x()) > REST_JITTER
+                                                or abs(mouse.y() - self.rest_at.y()) > REST_JITTER)
+        if not inside or (pressed and not held):
+            self.rest_since, self.rest_at = (now, mouse) if inside else (None, None)
+        elif self.rest_since is None or (drifted and not self.armed):  # still moving across it: not resting yet
+            self.rest_since, self.rest_at = now, mouse
         rested = (now - self.rest_since) * 1000 if self.rest_since is not None else 0
-        armed, hovered, see_through = pointer_state(self.shield, inside, pressed, rested, self.cfg["arm_ms"])
+        armed, hovered, see_through = pointer_state(self.shield, inside, pressed and not held, rested, self.cfg["arm_ms"])
+        if held:
+            armed, hovered, see_through = True, True, False
         if armed != self.armed and self.shield:
             self.armed = armed
             self.set_click_through(not armed)
@@ -228,28 +343,21 @@ class Glass(QWidget):
             if reduced_motion():
                 self.setWindowOpacity(opacity)
             else:
-                self.animate(b"windowOpacity", opacity, 140)
+                self.animate(b"windowOpacity", opacity, SEE_THROUGH_MS)
         if self.cfg["light_follow"] and not reduced_motion():
             self.follow_light(mouse)
         self.frames += 1
         if self.theme and not reduced_motion():
             self.update()  # the cover's colours drift inside the glass
-        if self.live and self.screen_ and self.frames % 6 == 0 and not self.moving():  # live glass, ~5 times a second
-            fresh, self.fingerprint = region_backdrop(self.screen_, corner.x(), corner.y(), w, h, self.cfg["blur"],
-                                                      self.fingerprint)
-            if fresh is not None:
-                self.set_backdrop(fresh)
-
-    def moving(self):
-        a = self.anims.get(b"pos")
-        return a is not None and a.state() == QPropertyAnimation.Running
+        if self.live and self.frames % 6 == 0 and not self.moving():  # live glass, about 5 times a second
+            self.refresh_live()
 
     def follow_light(self, mouse):
         center = self.mapToGlobal(self.rect().center())
         target = math.degrees(math.atan2(center.y() - mouse.y(), mouse.x() - center.x()))
         turn = (target - self.light + 180) % 360 - 180
         if abs(turn) > 0.5:
-            self.light += turn * 0.15  # eased, so the highlight glides instead of snapping
+            self.light += turn * 0.2  # eased, so the highlight glides instead of snapping
             self.update()
 
     def set_hover(self, on):
@@ -274,7 +382,7 @@ class Glass(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
-        if event.button() != Qt.LeftButton:
+        if event.button() != Qt.LeftButton or not self.pressed:
             return
         self.pressed = False
         self.update()
@@ -290,22 +398,39 @@ class Glass(QWidget):
         if not self.menu_items:
             return
         menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
         menu.setStyleSheet(STYLE.replace("#root *", "QMenu"))
         for text, fn in self.menu_items:
             menu.addAction(QAction(text, menu, triggered=fn))
         self.timer.stop()
         menu.exec(event.globalPos())
 
+    # --- drawing ---------------------------------------------------------------------------------------------
+    def shadow_pixmap(self, card, r):
+        """The soft drop shadow, drawn once per size instead of nine rounded rectangles every frame."""
+        key = (self.width(), self.height(), r)
+        if self.shadow is None or self.shadow[0] != key:
+            pix = QPixmap(self.size())
+            pix.fill(Qt.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(Qt.NoPen)
+            for i in range(SHADOW, 0, -2):
+                p.setBrush(QColor(0, 0, 0, 6))
+                p.drawRoundedRect(card.adjusted(-i, -i + 8, i, i + 8), r + i, r + i)
+            p.end()
+            self.shadow = (key, pix)
+        return self.shadow[1]
+
     def paintEvent(self, _):
+        if self.item is None:
+            return
         c, s = self.cfg, SHADOW
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         card = QRectF(self.rect()).adjusted(s, s, -s, -s)
         r = min(c["corner_radius"], card.height() / 2)
-        p.setPen(Qt.NoPen)  # wide, soft shadow: the glass floats above the desktop
-        for i in range(s, 0, -2):
-            p.setBrush(QColor(0, 0, 0, 6))
-            p.drawRoundedRect(card.adjusted(-i, -i + 8, i, i + 8), r + i, r + i)
+        p.drawPixmap(0, 0, self.shadow_pixmap(card, r))
         if self.glass:
             p.save()
             p.setClipPath(rounded(card, r))
@@ -313,7 +438,6 @@ class Glass(QWidget):
             p.restore()
         paint_flow(p, card, r, self.theme, self.frames * 0.033)
         paint_layers(p, card, r, c, self.light, self.scrim, 0.06 if self.pressed else 0.03 if self.hovered else 0)
-
 
 
 class ProgressLine(QWidget):
@@ -375,29 +499,75 @@ class Picture(QWidget):
         p.drawPixmap(r, self.pix, QRectF(0, (self.pix.height() - r.height()) / 2, r.width(), r.height()))
 
 
-
 class Popups:
     def __init__(self, cfg):
         self.cfg, self.items, self.alive, self.blurred, self.screen = cfg, [], set(), None, None
-        self.live = None  # can banners be left out of captures on this PC? (None until the first one is shown)
+        self.live = None  # can banners be left out of captures on this PC? (None until the first window is made)
+        self.pool = []  # hidden banner windows, ready to reuse
         self.waiting = []  # notifications held back while you're busy
+        self.allowed = lambda item: True  # set by the app: still wanted when shown? (not muted or paused since)
         self.on_open = None  # called with the item when a banner is clicked through (removes it from history)
         self.menu_for = None  # item -> [(text, callback)] for a banner's right-click menu
         self.on_media = None  # called with "prev" / "toggle" / "next" from a song banner's buttons
 
+    # --- the window pool -------------------------------------------------------------------------------------
+    def new_window(self):
+        win = Glass(self.cfg)
+        win.made_live = bool(self.cfg["live_glass"])  # has the GPU surface live glass needs
+        win.on_close, win.on_button = self.close, self.press
+        win.timer.timeout.connect(lambda: self.close(win))
+        if self.cfg["live_glass"]:
+            win.setGeometry(-30000, -30000, 40, 40)  # shown once off-screen: creates its GPU surface now
+            win.setWindowOpacity(0)
+            win.show()
+            private = win.make_private()
+            win.hide()
+            if self.live is None:
+                self.live = private
+                logging.info("live glass %s", "on" if private else "unavailable, using snapshots")
+        return win
+
+    def prewarm(self, count=None):
+        """Make banner windows ahead of time, one per call (each costs up to ~0.8 s), so none is made on arrival."""
+        if len(self.pool) + len(self.alive) < (count or self.cfg["max_visible"] + 1):
+            self.pool.append(self.new_window())
+            return True
+        return False
+
+    def take(self, item):
+        self.pool = [w for w in self.pool if w.made_live == bool(self.cfg["live_glass"]) or w.deleteLater()]
+        win = self.pool.pop() if self.pool else self.new_window()
+        win.load(self.cfg, item)
+        win.live = bool(self.cfg["live_glass"] and self.live and win.private)
+        return win
+
+    def release(self, win):
+        self.alive.discard(win)
+        win.hide()
+        if len(self.pool) < self.cfg["max_visible"] + 1 and win.made_live == bool(self.cfg["live_glass"]):
+            self.pool.append(win)
+        else:
+            win.deleteLater()
+        if not self.alive:
+            self.blurred = None  # the monitor snapshot isn't needed until the next banner
+
+    # --- what to show ----------------------------------------------------------------------------------------
     def request(self, item):
         """Show a notification now, or as soon as you're not busy."""
         self.waiting.append(item)
+        del self.waiting[:-50]  # a long full-screen session: keep the latest; all of them are in the history panel
         self.flush()
 
     def holding(self):
         return (self.cfg["hold_fullscreen"] and busy_screen()) or (self.cfg["click_shield"] and mouse_down())
 
     def flush(self):
+        """Show held notifications once you're free, re-checking each (muted or paused since?)."""
         if self.waiting and not self.holding():
-            for item in self.waiting[-self.cfg["max_visible"]:]:
-                self.show(item, action=lambda item=item: self.open(item))
+            items = [i for i in self.waiting if self.allowed(i)]
             self.waiting.clear()
+            for item in items[-self.cfg["max_visible"]:]:
+                self.show(item, action=lambda item=item: self.open(item))
 
     def open(self, item):
         if self.cfg["click_opens"]:
@@ -407,11 +577,12 @@ class Popups:
 
     def press(self, win, action, button=None):
         if action["kind"] == "media":  # player controls: the banner stays
-            if self.on_media:
-                self.on_media(action["args"])
+            if self.on_media:  # sent to the player this banner was about, even if another one is current now
+                self.on_media(action["args"], win.item.get("player") or {})
             if action["args"] == "toggle" and button is not None:
                 button.setText(GLYPH["play"] if button.text() == GLYPH["pause"] else GLYPH["pause"])
-            win.timer.start() if win.timer.interval() and not win.hovered else None
+            if win.timer.interval() and not win.hovered:
+                win.timer.start()
             return
         item = win.item
         in_background(lambda: (run_action(item, action), remove_original(item["nid"])))
@@ -432,51 +603,51 @@ class Popups:
         return None
 
     def show(self, item, sound=True, action=None):
-        old = self.same_thread(item)
-        if old is not None:  # one banner per chat: "3 new" instead of three banners; progress updates in place
+        screen = pick_screen(self.cfg)
+        if self.screen is not None and screen is not self.screen:  # monitor changed in settings: start afresh there
+            for gone in list(self.items):
+                self.close(gone)
+        replacing = self.same_thread(item)
+        if replacing is not None and item["progress"] and replacing.item["progress"] and replacing.progress is not None:
+            replacing.update_progress(item)  # same download: move its bar, nothing else
+            replacing.action = action  # a click now opens the latest version
+            if self.menu_for:
+                replacing.menu_items = self.menu_for(item)
+            if replacing.timer.interval() and not replacing.hovered:
+                replacing.timer.start()
+            return replacing
+        if replacing is not None:  # one banner per chat: "3 new" instead of three banners
             if not item["progress"] and not item["media"]:
-                item["count"] = old.item["count"] + 1
+                item["count"] = replacing.item["count"] + 1
             sound = sound and not item["progress"]
         if sound:
             play(self.cfg["sound"])
-        screen = pick_screen(self.cfg)
-        live = self.cfg["live_glass"] and self.live is True
+        win = self.take(item)  # hidden until placed, so it never shows up in the snapshot below
         # Without live glass, screenshots would include our own banners: take one only while none are on screen.
         # ponytail: snapshot glass shows the desktop as it was when the first banner of a burst appeared
-        if not live and (not self.alive or screen is not self.screen or self.blurred is None):
+        if not win.live and (not self.alive or screen is not self.screen or self.blurred is None):
             self.blurred = backdrop(screen, self.cfg["blur"])
-        if screen is not self.screen and self.screen is not None:
-            for old in list(self.items):  # monitor changed in settings: start the stack afresh there
-                self.close(old)
         self.screen = screen
-        win = Glass(self.cfg, item)
-        win.action, win.live = action, live
-        win.on_close, win.on_button = self.close, self.press
+        win.action = action
         if self.menu_for:
             win.menu_items = self.menu_for(item)
         if not win.sticky:  # calls, alarms and reminders stay until you deal with them, like in Windows
             win.timer.setInterval(self.cfg["duration_seconds"] * 1000)
-        win.timer.timeout.connect(lambda: self.close(win))
         self.alive.add(win)
-        if old is not None:
-            self.items[self.items.index(old)] = win
-            old.timer.stop()
-            old.fade_out(lambda: (self.alive.discard(old), old.deleteLater()))
+        is_new = replacing is None
+        if replacing is not None:
+            self.items[self.items.index(replacing)] = win
+            replacing.timer.stop()
+            replacing.fade_out(lambda w=replacing: self.release(w))
         else:
             self.items.insert(0, win)
         loose = [w for w in self.items if not w.sticky]
-        for old in loose[max(1, self.cfg["max_visible"] - (len(self.items) - len(loose))):]:
-            self.close(old)
-        self.layout(new=None if old is not None else win)
-        if old is not None:
+        for victim in loose[max(1, self.cfg["max_visible"] - (len(self.items) - len(loose))):]:
+            self.close(victim)
+        self.layout(new=win if is_new else None)
+        if not is_new:
             win.setWindowOpacity(1)
         win.show()
-        if self.cfg["live_glass"]:
-            private = win.make_private()
-            if self.live is None:
-                self.live = private
-                logging.info("live glass %s", "on" if private else "unavailable, using snapshots")
-            win.live = private and self.live
         if win.timer.interval():
             win.timer.start()
         return win
@@ -485,7 +656,7 @@ class Popups:
         if win in self.items:
             self.items.remove(win)
             win.timer.stop()
-            win.fade_out(lambda: (self.alive.discard(win), win.deleteLater()))
+            win.fade_out(lambda w=win: self.release(w))
             self.layout()
 
     def screen_removed(self, screen):
@@ -493,8 +664,8 @@ class Popups:
             self.screen = self.blurred = None
             for win in list(self.items):
                 self.items.remove(win)
-                self.alive.discard(win)
-                win.deleteLater()
+                win.ticker.stop()
+                self.release(win)
 
     def layout(self, new=None):
         if self.screen is None:

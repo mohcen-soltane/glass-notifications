@@ -100,11 +100,12 @@ def media_app(source):
     """Best guess at the Start-menu app behind a media source ("Spotify.exe", "chrome.exe" or a Store app id)."""
     if "!" in source:
         return source, START_NAMES.get(source, source.split("!")[-1])
+    names = START_NAMES.copy()  # the Start-menu scan may be filling it in on another thread
     stem = Path(source).stem.lower()
-    exact = [a for a in START_NAMES if a.lower() == stem or Path(a).stem.lower() == stem]
-    loose = [a for a, n in START_NAMES.items() if stem in a.lower() or stem in n.lower().replace(" ", "")]
+    exact = [a for a in names if a.lower() == stem or Path(a).stem.lower() == stem]
+    loose = [a for a, n in names.items() if stem in a.lower() or stem in n.lower().replace(" ", "")]
     aumid = (exact or loose or [""])[0]
-    return aumid, START_NAMES.get(aumid) or stem.capitalize()
+    return aumid, names.get(aumid) or stem.capitalize()
 
 
 
@@ -118,7 +119,15 @@ class Media:
     def start(self):
         if not self.running:
             self.running = True
-            threading.Thread(target=lambda: asyncio.run(self.loop()), daemon=True).start()
+            threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        try:
+            asyncio.run(self.loop())
+        except Exception:
+            logging.exception("now playing stopped")
+        finally:
+            self.running, self.state = False, None  # start() can bring it back
 
     def send(self, *command):
         self.commands.put(command)
@@ -133,10 +142,16 @@ class Media:
 
     async def loop(self):
         from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as Manager
-        try:
-            manager = await Manager.request_async()
-        except Exception:
-            logging.exception("now playing unavailable")
+        manager = None
+        for wait in (1, 2, 5, 10, 30):  # the media service can be slow to come up at sign-in
+            try:
+                manager = await Manager.request_async()
+                break
+            except Exception:
+                logging.warning("now playing not ready yet, trying again in %s s", wait)
+                await asyncio.sleep(wait)
+        if manager is None:
+            logging.error("now playing unavailable")
             return
         meta, key, cover, retries, tick = {}, None, b"", 0, 0
         previous, album_changed = b"", False
@@ -178,20 +193,28 @@ class Media:
                                           "shuffle": c.is_shuffle_enabled, "repeat": c.is_repeat_enabled}}
             except Exception:  # a player closing mid-read; never stop watching
                 logging.exception("now playing: read failed")
+                self.state = None  # don't keep showing what can't be read any more
                 await asyncio.sleep(2)
             tick += 1
             await asyncio.sleep(0.5)
 
     async def run(self, manager, command):
-        state = self.state
+        name, *args = command
+        source = args.pop() if args and isinstance(args[-1], dict) else None  # the player the button belonged to
+        state = source or self.state
         if not state:
             return
         session = next((s for s in manager.get_sessions() if s.source_app_user_model_id == state["source"]), None)
         if session is None:
             return
-        name, *args = command
         if name == "toggle":
-            await session.try_toggle_play_pause_async()
+            c = session.get_playback_info().controls
+            if c.is_play_pause_toggle_enabled:
+                await session.try_toggle_play_pause_async()
+            elif session.get_playback_info().playback_status == 4 and c.is_pause_enabled:  # some players only
+                await session.try_pause_async()                                            # support each on its own
+            elif c.is_play_enabled:
+                await session.try_play_async()
         elif name == "next":
             await session.try_skip_next_async()
         elif name == "prev":
@@ -212,13 +235,21 @@ async def read_stream(reference):
     if reference is None:
         return b""
     from winrt.windows.storage.streams import Buffer, InputStreamOptions
+    stream = None
     try:
         stream = await reference.open_read_async()
-        buffer = Buffer(stream.size)
-        await stream.read_async(buffer, stream.size, InputStreamOptions.READ_AHEAD)
-        return bytes(buffer)
+        data, size = b"", min(stream.size, 8_000_000)  # covers are small; never read a huge stream into memory
+        while len(data) < size:  # a read may return less than asked: keep going to the end
+            chunk = await stream.read_async(Buffer(size - len(data)), size - len(data), InputStreamOptions.READ_AHEAD)
+            if not chunk.length:
+                break
+            data += bytes(chunk)
+        return data
     except Exception:
         return b""
+    finally:
+        if stream is not None:
+            stream.close()
 
 
 

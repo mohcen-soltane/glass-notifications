@@ -43,7 +43,7 @@ LINES = [  # (scene time, text)
 ]
 POPS, CLICKS = [5.0, 6.3, 7.6, 32.2], [33.9]  # scene times of banner arrivals and the click
 patch("save", lambda cfg: None)  # the settings window must not touch the real config
-CFG = {**G.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "light_follow": False, "sound": "",
+CFG = {**G.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "seen_apps": {}, "light_follow": False, "sound": "",
        "live_glass": False, "click_shield": False,
        "width": 440, "padding": 16, "title_size": 13, "text_size": 12, "app_size": 10}
 SLACK = next((a for a in G.known_apps() if "slack" in a.lower()), "")
@@ -167,7 +167,7 @@ class Video:
         self.settings = self.settings_shots()
 
     def settings_shots(self):
-        cfg = {**G.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "light_follow": False, "sound": ""}
+        cfg = {**G.DEFAULTS, "banner_backup": {}, "presets": {}, "muted_apps": {}, "seen_apps": {}, "light_follow": False, "sound": ""}
         win = G.Settings(cfg, G.Popups(cfg))
         win.setAttribute(Qt.WA_DontShowOnScreen)
         win.resize(1180, 820)

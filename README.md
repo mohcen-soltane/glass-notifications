@@ -59,20 +59,41 @@ Needs Windows 10 2004 or newer and Python 3.14.
 
 ```
 pip install -r requirements.txt
-python notify.py           # settings window; keeps running in the tray
-python notify.py --test    # self-check
-python check_gui.py        # behaviour checks on real windows (moves the mouse briefly)
+python notify.py              # settings window; keeps running in the tray
+python notify.py --test       # self-check (logic, plus one real banner)
+python tests/check_gui.py     # behaviour checks on real windows, with a simulated mouse
 ```
+
+### Project layout
+
+```
+notify.py              launcher (and the PyInstaller entry point)
+glassnotify/
+  config.py            settings: defaults, the settings-page schema, presets, load/save
+  system.py            Windows plumbing: banner switches, startup, app catalog, activation, icons
+  toasts.py            reading notifications from Windows' notification database
+  focus.py             click-shield, quiet and duplicate rules
+  media.py             now playing: media sessions, cover palettes and themes
+  optics.py            glass optics: blur, refraction, springs, screen capture (heavy work runs on a worker thread)
+  updates.py           updates from GitHub Releases
+  app.py               wires everything together: watcher, banners, island, tray, history
+  selfcheck.py         what --test runs
+  ui/                  banner.py, island.py, settings.py, history.py, common.py
+tests/check_gui.py     behaviour checks on real windows
+build.py, installer.iss  the installer
+```
+
+Each module only imports the ones above it in this list (`app` and `selfcheck` sit on top of everything), so there are no import cycles.
 
 ## Build and release
 
 `python build.py` makes `dist/GlassNotifications-Setup-<version>.exe` and `dist/latest.json` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)).
 
-To publish a release, raise `VERSION` in `notify.py`, commit, then push a matching tag:
+To publish a release, raise `VERSION` in `glassnotify/config.py` (say to 4.1.1), commit, then push the matching tag:
 
 ```
-git tag v4.0.1
-git push origin v4.0.1
+git tag v4.1.1
+git push origin v4.1.1
 ```
 
 GitHub Actions builds the installer, runs the self-check and publishes the release. Installed copies pick it up within 6 hours.

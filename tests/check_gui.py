@@ -1,7 +1,7 @@
-"""Behaviour checks that need real windows: python check_gui.py   (python G.py --test covers the logic)
+"""Behaviour checks that need real windows: python tests/check_gui.py   (python notify.py --test covers the logic)
 
-Briefly moves the mouse pointer and puts it back. Never touches your config or registry for good:
-anything it changes is put back.
+Uses a simulated mouse pointer, so it never moves yours and your own mouse use can't upset it. Never touches
+your config or registry for good: anything it changes is put back.
 """
 import hashlib
 import json
@@ -18,6 +18,9 @@ from PySide6.QtGui import QCursor, QMouseEvent
 from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
 app = QApplication([])
+pointer = [QPoint(-9999, -9999)]  # the simulated mouse: far away until a check moves it
+QCursor.pos = staticmethod(lambda: QPoint(pointer[0]))
+patch("mouse_down", lambda: False)
 patch("CONFIG", Path(tempfile.mkdtemp()) / "config.json")  # never the real settings
 failures = []
 
@@ -95,14 +98,14 @@ patch("busy_screen", real_busy)
 win = pop.items[0] if pop.items else None
 check("shown once free", win is not None)
 wait(1.2)
-home = QCursor.pos()
+home = QPoint(-9999, -9999)
 w, h = win.card_size()
-QCursor.setPos(win.mapToGlobal(QPoint(G.SHADOW + w // 2, G.SHADOW + h // 2)))
+pointer.__setitem__(0, win.mapToGlobal(QPoint(G.SHADOW + w // 2, G.SHADOW + h // 2)))
 wait(0.15)
 check("passing over: see-through, clicks pass", win.see_through and not win.armed)
 wait(0.6)
 check("resting on it: usable", win.armed and not win.see_through)
-QCursor.setPos(home)
+pointer.__setitem__(0, home)
 wait(0.2)
 check("mouse left: click-through again", not win.armed)
 check("live glass", pop.live is True and win.glass is not None)
@@ -111,7 +114,7 @@ check("live glass", pop.live is True and win.glass is not None)
 sounds = []
 real_play = G.play
 patch("play", sounds.append)
-pop = G.Popups(cfg(position="top-left", sound="ding.wav"))
+pop = G.Popups(cfg(position="top-left", sound="ding.wav", duration_seconds=60))  # no time-outs mid-check
 for text in ("one", "two", "three"):
     pop.show(G.note("Slack", ["Maya", text], "A.Slack!Slack"))
 wait(0.3)
@@ -126,7 +129,7 @@ check("progress updates the same banner, silently", len(files) == 1 and files[0]
       and len(sounds) == 4)
 patch("play", real_play)
 sent = []
-pop.on_media = sent.append
+pop.on_media = lambda command, player=None: sent.append(command)
 song = pop.show(G.note("Spotify", ["Song"], "", media=True,
                             actions=[{"label": "pause", "kind": "media", "args": "toggle"}]), sound=False)
 wait(0.3)
@@ -153,15 +156,15 @@ island = G.Island(ic, fake)
 wait(2.0, lambda: island.isVisible() and island.alpha > 0.9 and abs(island.vh) < 1)
 check("island shows while something plays", island.isVisible() and island.alpha > 0.9)
 check("island is compact until you rest on it", abs(island.h - G.Island.COMPACT[1]) < 2 and not island.armed)
-home = QCursor.pos()
-QCursor.setPos(island.mapToGlobal(island.pill().center().toPoint()))
+home = QPoint(-9999, -9999)
+pointer.__setitem__(0, island.mapToGlobal(island.pill().center().toPoint()))
 wait(1.2)
 check("resting on the island expands it", island.armed and island.h > G.Island.EXPANDED[1] - 4)
 toggle = island.rects.get("toggle")
 if toggle:
     click(island, toggle.center())
 check("island play/pause reaches the player", ("toggle",) in fake.sent)
-QCursor.setPos(home)
+pointer.__setitem__(0, home)
 ic["island"] = False
 wait(1.0)
 check("island off: it goes away", not island.isVisible())
@@ -212,8 +215,8 @@ check("clicking a row opens it", opened and opened[0]["app"] == "Chrome")
 # --- updater: finds, verifies and installs; rejects tampered files
 folder = Path(tempfile.mkdtemp())
 payload = b"pretend installer"
-(folder / "Setup-9.9.9.exe").write_bytes(payload)
-info = {"version": "9.9.9", "installer": "Setup-9.9.9.exe", "sha256": hashlib.sha256(payload).hexdigest()}
+(folder / "GlassNotifications-Setup-9.9.9.exe").write_bytes(payload)
+info = {"version": "9.9.9", "installer": "GlassNotifications-Setup-9.9.9.exe", "sha256": hashlib.sha256(payload).hexdigest()}
 (folder / "latest.json").write_text(json.dumps(info))
 check("update found", G.check_update(str(folder))["version"] == "9.9.9")
 try:

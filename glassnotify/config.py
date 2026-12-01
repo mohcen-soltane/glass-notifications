@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 
 
 
@@ -113,14 +113,43 @@ def load():
         except OSError:
             pass
         saved = {}
+    if not isinstance(saved, dict):  # valid JSON, but not settings (null, a list...)
+        logging.warning("config.json isn't a settings object, starting from defaults")
+        saved = {}
     extra = {"banner_backup": {}, "presets": {}, "muted_apps": {}, "seen_apps": {}}
-    cfg = {**DEFAULTS, **extra, **{k: v for k, v in saved.items() if k in DEFAULTS or k in extra}}
-    if saved and saved.get("look_version", 1) < DEFAULTS["look_version"]:
+    cfg = {**DEFAULTS, **extra}
+    for key, value in saved.items():  # keep only known settings of the expected kind; anything odd stays default
+        if key in extra and isinstance(value, dict):
+            cfg[key] = value
+        elif key in DEFAULTS and valid(DEFAULTS[key], value):
+            cfg[key] = clean(key, value)
+    cfg["presets"] = {name: {k: clean(k, v) for k, v in preset.items() if k in FORM_KEYS and valid(DEFAULTS[k], v)}
+                      for name, preset in cfg["presets"].items() if isinstance(preset, dict)}
+    version = saved.get("look_version", 1)
+    if saved and isinstance(version, int) and version < DEFAULTS["look_version"]:
         # first start after the Liquid Glass redesign: keep the old look as a preset, switch to the new one
-        cfg["presets"]["My previous look"] = {k: cfg[k] for k in FORM_KEYS}
+        name = next(n for n in ("My previous look", *(f"My previous look {i}" for i in range(2, 99)))
+                    if n not in cfg["presets"])
+        cfg["presets"][name] = {k: cfg[k] for k in FORM_KEYS}
         cfg.update({k: DEFAULTS[k] for k in LOOK_KEYS + ["look_version"]})
         save(cfg)
     return cfg
+
+
+def valid(default, value):
+    """value has the same kind as the default (numbers may be int or float, but never True/False)."""
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and abs(value) < 1e13
+    return isinstance(value, type(default))
+
+
+def clean(key, value):
+    """Whole-number settings (sizes, counts) stay whole; pause_until is a time and keeps its fraction."""
+    if isinstance(DEFAULTS.get(key), int) and not isinstance(DEFAULTS[key], bool) and key != "pause_until":
+        return int(round(value))
+    return value
 
 
 

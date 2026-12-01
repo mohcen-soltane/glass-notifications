@@ -5,7 +5,7 @@ from ..config import (
 from ..focus import ago
 from ..optics import LENS, blur, rounded
 from ..system import all_apps, get_startup, hide_banners, known_apps, play, restore_banners, set_startup
-from ..toasts import note
+from ..toasts import access_status, note
 from ..ui.banner import Glass
 from ..ui.common import CONTROL_WIDTH, SHADOW, STYLE, Switch, app_icon, pick_screen, swatch
 from ..updates import bundled_update_source
@@ -87,6 +87,7 @@ class Settings(QWidget):
         super().__init__(objectName="root")
         self.cfg, self.popups, self.updater = cfg, popups, updater
         self.preview_timer = QTimer(self, singleShot=True, interval=60)  # sliders: redraw once you pause
+        self.save_timer = QTimer(self, singleShot=True, interval=400, timeout=lambda: save(self.cfg))  # and save then
         self.setAttribute(Qt.WA_StyledBackground)
         self.setWindowTitle("Glass Notifications")
         self.setWindowIcon(app_icon())
@@ -396,8 +397,8 @@ class Settings(QWidget):
         self.build_pages()
 
     def set(self, key, value):
-        self.cfg[key] = value
-        save(self.cfg)
+        self.cfg[key] = value  # in effect at once; written to disk once you stop dragging
+        self.save_timer.start()
         self.preview_timer.start()
 
     def apply(self, values):
@@ -448,8 +449,17 @@ class Settings(QWidget):
             self.fill_presets()
 
     def toggle(self, on):
+        if on and access_status() != 1:
+            QMessageBox.warning(self, "Glass Notifications", "Windows isn't letting the app read notifications, so it "
+                                "can't replace them. Allow it in Windows Settings > Privacy > Notifications, then "
+                                "restart the app.")
+            self.switch.blockSignals(True)
+            self.switch.setChecked(False)
+            self.switch.blockSignals(False)
+            on = False
         self.cfg["enabled"] = on
         hide_banners(self.cfg, all_apps()) if on else restore_banners(self.cfg)
+        save(self.cfg)  # even when no app needed changing
         self.show_status()
 
     def show_status(self):
@@ -458,6 +468,17 @@ class Settings(QWidget):
     def send_test(self, sound=True):
         self.popups.show(note("Glass Notifications", ["Test notification", "This is how notifications will look on your screen."],
                               actions=[{"label": "Got it", "kind": "system", "args": "dismiss"}]), sound)
+
+    def showEvent(self, event):
+        self.build_pages()  # picks up what changed while hidden: new apps, island turned off from its menu...
+        self.switch.setChecked(self.cfg["enabled"])
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        if self.save_timer.isActive():
+            self.save_timer.stop()
+            save(self.cfg)
+        super().hideEvent(event)
 
     def closeEvent(self, event):
         event.ignore()

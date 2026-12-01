@@ -7,11 +7,26 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import winreg
 import winsound
 from pathlib import Path
 from PySide6.QtGui import QImage
+
+user32, gdi32, kernel32 = ctypes.windll.user32, ctypes.windll.gdi32, ctypes.windll.kernel32
+user32.GetDC.restype, user32.GetDC.argtypes = wt.HDC, [wt.HWND]
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.GetWindowLongW.restype, user32.GetWindowLongW.argtypes = ctypes.c_long, [wt.HWND, ctypes.c_int]
+user32.SetWindowLongW.restype, user32.SetWindowLongW.argtypes = ctypes.c_long, [wt.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowDisplayAffinity.restype, user32.SetWindowDisplayAffinity.argtypes = wt.BOOL, [wt.HWND, wt.DWORD]
+user32.SystemParametersInfoW.restype = wt.BOOL
+user32.SystemParametersInfoW.argtypes = [wt.UINT, wt.UINT, ctypes.c_void_p, wt.UINT]
+gdi32.GetObjectW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p]
+gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+gdi32.DeleteObject.argtypes = [wt.HANDLE]
+kernel32.CreateMutexW.restype, kernel32.CreateMutexW.argtypes = wt.HANDLE, [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
 
 
 # --- Windows banners: per-app "Show notification banners" switch ----------------------------
@@ -43,29 +58,67 @@ def set_banner(aumid, value):
 
 def known_apps():
     out = []
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG) as k:
-        while True:
-            try:
-                out.append(winreg.EnumKey(k, len(out)))
-            except OSError:
-                return out
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG) as k:
+            while True:
+                try:
+                    out.append(winreg.EnumKey(k, len(out)))
+                except OSError as e:
+                    if e.winerror != 259:  # anything but "no more items"
+                        logging.warning("listing notification settings stopped early: %s", e)
+                    return out
+    except FileNotFoundError:  # a fresh PC where no app has notified yet
+        return out
 
 
 
 def hide_banners(cfg, apps):
-    new = [a for a in apps if a and a not in cfg["banner_backup"]]
+    backup = cfg["banner_backup"]
+    known = {a.lower() for a in backup}
+    new = []
+    for a in apps:  # once per app: Windows treats app ids case-insensitively, and the lists overlap
+        if a and a.lower() not in known:
+            known.add(a.lower())
+            new.append(a)
+        elif a and a in backup:  # backed up before, but the change may have been lost (a crash, a failed write)
+            try:
+                if get_banner(a) != 0:
+                    set_banner(a, 0)
+            except OSError:
+                logging.exception("can't hide banners of %s", a)
+    if not new:
+        return
     for a in new:
-        cfg["banner_backup"][a] = get_banner(a)  # remember the user's own setting for restore
-        set_banner(a, 0)
-    if new:
-        save(cfg)
+        try:
+            backup[a] = get_banner(a)  # the user's own setting, read before we change anything
+        except OSError:
+            logging.exception("can't read banner setting of %s", a)
+    save(cfg)  # the originals are on disk before the first change, so a crash can't lose them
+    for a in new:
+        if a in backup:
+            try:
+                set_banner(a, 0)
+            except OSError:
+                logging.exception("can't hide banners of %s", a)
 
 
 
 def restore_banners(cfg):
+    failed = {}
     for a, value in cfg["banner_backup"].items():
-        set_banner(a, value)
-    cfg["banner_backup"] = {}
+        try:
+            if value is None:
+                try:  # only touch a key that's still there: never recreate one Windows removed
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, f"{REG}\\{a}", 0, winreg.KEY_SET_VALUE) as k:
+                        winreg.DeleteValue(k, "ShowBanner")
+                except FileNotFoundError:
+                    pass
+            else:
+                set_banner(a, value)
+        except OSError:
+            logging.exception("can't restore banners of %s", a)
+            failed[a] = value  # kept, so the next restore tries again
+    cfg["banner_backup"] = failed
     save(cfg)
 
 
@@ -84,15 +137,26 @@ MUTEX = None  # held while running, so the installer can tell (Inno Setup AppMut
 
 
 def claim_instance_lock():
+    """True if this is the only running copy."""
     global MUTEX
-    MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "GlassNotificationsRunning")
+    MUTEX = kernel32.CreateMutexW(None, False, "GlassNotificationsRunning")
+    if not MUTEX:  # couldn't even create it: carry on rather than refuse to start
+        logging.warning("can't create the single-copy lock (error %s)", ctypes.GetLastError())
+        return True
+    if ctypes.GetLastError() == 183:  # ERROR_ALREADY_EXISTS: another copy holds it
+        kernel32.CloseHandle(MUTEX)
+        MUTEX = None
+        return False
+    return True
 
 
 
 def release_instance_lock():
     """Before handing over to the installer, so setup doesn't wait for us."""
+    global MUTEX
     if MUTEX:
-        ctypes.windll.kernel32.CloseHandle(MUTEX)
+        kernel32.CloseHandle(MUTEX)
+        MUTEX = None
 
 
 
@@ -168,17 +232,18 @@ Get-StartApps | ForEach-Object { "app`t$($_.AppID)`t$($_.Name)" }"""
                              timeout=60, creationflags=subprocess.CREATE_NO_WINDOW).stdout
     except (OSError, subprocess.TimeoutExpired):
         out = ""
-    apps = []
+    apps, names = [], {}
     for line in out.splitlines():
         first, _, second = line.partition("\t")
         if first == "app":
-            aumid, _, name = second.partition("	")
+            aumid, _, name = second.partition("\t")
             if "://" not in aumid:  # skip website shortcuts
                 apps.append(aumid.strip())
-                START_NAMES[aumid.strip()] = name.strip()
+                names[aumid.strip()] = name.strip()
         else:
             found.setdefault(first.strip(), second.strip())
-    ACTIVATORS.update(found)
+    ACTIVATORS.update(found)  # dict.update and slice assignment are single steps: other threads see old or new
+    START_NAMES.update(names)
     START_APPS[:] = apps
 
 
@@ -207,11 +272,22 @@ def com_call(clsid, iid, method, argtypes, *args):
 
 
 
-def registered_scheme(uri):
-    scheme = uri.partition(":")[0]
+UNSAFE_SCHEMES = {"file", "shell", "ms-msdt", "search-ms", "search", "ms-officecmd", "ms-cxh", "ms-cxh-full",
+                  "javascript", "vbscript", "res", "mk", "its", "ms-its", "hcp", "help"}
+
+
+def safe_link(uri):
+    """A notification link we may hand to Windows: a registered URL protocol (slack://, https:, mailto:...),
+    never a file, a network share, or a handler known to be abused."""
+    scheme, colon, rest = uri.partition(":")
+    scheme = scheme.lower()
+    if not colon or len(scheme) < 2 or scheme in UNSAFE_SCHEMES or not scheme.replace("-", "").replace(".", "").replace(
+            "+", "").isalnum() or "\\" in rest[:4]:  # a \\server\share path, not a web address
+        return False
     try:
-        winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme).Close()
-        return bool(scheme)
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme) as k:
+            winreg.QueryValueEx(k, "URL Protocol")  # marks a link handler, not a file type
+        return True
     except OSError:
         return False
 
@@ -221,7 +297,7 @@ def activate(aumid, launch):
     """Do what Windows does when the original notification is clicked; fall back to opening the app."""
     ctypes.windll.user32.AllowSetForegroundWindow(-1)  # let the app we start come to the front
     kind, args = launch or ("", "")
-    if kind == "protocol" and registered_scheme(args):  # e.g. slack://channel?id=...
+    if kind == "protocol" and safe_link(args):  # e.g. slack://channel?id=...
         os.startfile(args)
         return
     if kind == "foreground" and aumid in ACTIVATORS:  # desktop apps: INotificationActivationCallback::Activate
@@ -243,13 +319,14 @@ def in_background(fn):
     ctypes.windll.user32.AllowSetForegroundWindow(-1)  # we just got the click, so we may pass focus on
 
     def run():
-        ctypes.windll.ole32.CoInitializeEx(None, 0)
+        ready = ctypes.windll.ole32.CoInitializeEx(None, 0) >= 0  # S_OK and S_FALSE both need a matching uninit
         try:
             fn()
         except Exception:
             logging.exception("click-through failed")
         finally:
-            ctypes.windll.ole32.CoUninitialize()
+            if ready:
+                ctypes.windll.ole32.CoUninitialize()
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -296,11 +373,17 @@ def mouse_down():
 
 
 
+_MOTION = [0.0, False]
+
+
 def reduced_motion():
-    """True when "Show animations in Windows" is turned off."""
-    on = ctypes.c_bool(True)
-    ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0)  # SPI_GETCLIENTAREAANIMATION
-    return not on.value
+    """True when "Show animations in Windows" is turned off (checked at most twice a second)."""
+    now = time.monotonic()
+    if now - _MOTION[0] > 0.5:
+        on = wt.BOOL(1)
+        ok = user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0)  # SPI_GETCLIENTAREAANIMATION
+        _MOTION[:] = [now, bool(ok) and not on.value]
+    return _MOTION[1]
 
 
 

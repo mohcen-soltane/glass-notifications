@@ -1,9 +1,10 @@
 """Updates from GitHub Releases (or a folder): check, download, verify, hand over to the installer."""
 from .config import FROZEN, GITHUB_UPDATES, VERSION
-from .system import release_instance_lock
+from .system import claim_instance_lock, release_instance_lock
 from .toasts import note
 import hashlib
 import json
+import re
 import logging
 import subprocess
 import sys
@@ -31,29 +32,48 @@ def bundled_update_source():
 
 
 
-def read_source(source, name):
-    """Bytes of file `name` from an update source: a web folder (http/https) or a local or network folder."""
+MAX_MANIFEST, MAX_INSTALLER = 64_000, 300_000_000
+INSTALLER_NAME = re.compile(r"GlassNotifications-Setup-\d+(\.\d+){1,3}\.exe")
+
+
+def read_source(source, name, limit):
+    """Bytes of file `name` from an update source: a web folder (https only) or a local or network folder."""
     if Path(name).name != name:
         raise ValueError(f"bad file name in update info: {name!r}")
-    if source.startswith(("http://", "https://")):
+    if source.startswith("http://"):
+        raise ValueError("updates need an https:// address")
+    if source.startswith("https://"):
         with urllib.request.urlopen(source.rstrip("/") + "/" + urllib.parse.quote(name), timeout=30) as r:
-            return r.read()
-    return (Path(source) / name).read_bytes()
+            if not r.geturl().startswith("https://"):  # a redirect that drops encryption
+                raise ValueError("the update address redirected away from https")
+            data = r.read(limit + 1)
+    else:
+        with open(Path(source) / name, "rb") as f:
+            data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{name} is larger than an update can be")
+    return data
 
 
 
 def check_update(source):
     """The source's latest.json as a dict when it offers a newer version, else None."""
-    info = json.loads(read_source(source, "latest.json"))
+    info = json.loads(read_source(source, "latest.json", MAX_MANIFEST))
+    if not (isinstance(info, dict) and isinstance(info.get("version"), str) and re.fullmatch(r"\d+(\.\d+){1,3}", info["version"])
+            and isinstance(info.get("installer"), str) and INSTALLER_NAME.fullmatch(info["installer"])
+            and isinstance(info.get("sha256"), str) and re.fullmatch(r"[0-9a-fA-F]{64}", info["sha256"])):
+        raise ValueError("the update information is malformed")
+    info["notes"] = str(info.get("notes") or "")[:200]
     return info if version_tuple(info["version"]) > version_tuple(VERSION) else None
 
 
 
 def download_update(source, info):
-    data = read_source(source, info["installer"])
+    data = read_source(source, info["installer"], MAX_INSTALLER)
     if hashlib.sha256(data).hexdigest().lower() != info["sha256"].lower():
         raise ValueError("the update file is damaged or was changed (checksum mismatch)")
-    path = Path(tempfile.gettempdir()) / info["installer"]
+    folder = Path(tempfile.mkdtemp(prefix="glass-update-"))  # a fresh private folder: nothing can be swapped in
+    path = folder / info["installer"]
     path.write_bytes(data)
     return path
 
@@ -113,14 +133,26 @@ class Updater:
         kind, value, manual, job = self.result
         self.result, self.busy = None, False
         if kind == "error":
+            if not isinstance(value, Path):
+                self.found = None  # an offer from before isn't confirmed any more
             self.set_status(f"Couldn't update: {value}")
             if manual:
                 self.popups.show(note("Glass Notifications", ["Couldn't check for updates", str(value)]), sound=False)
         elif isinstance(value, Path):  # download finished: hand over to the installer and get out of its way
             release_instance_lock()
-            subprocess.Popen([str(value), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            try:
+                subprocess.Popen([str(value), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+            except OSError as error:  # blocked by antivirus, or the file vanished: keep running
+                if not claim_instance_lock():
+                    logging.warning("another copy started meanwhile; leaving it to that one")
+                    QApplication.quit()
+                    return
+                logging.exception("can't start the installer")
+                self.set_status(f"Couldn't start the update: {error}")
+                return
             QApplication.quit()
         elif value is None:
+            self.found = None
             self.set_status(f"You're up to date ({VERSION})")
             if manual:
                 self.popups.show(note("Glass Notifications", ["You're up to date", f"Version {VERSION} is the latest."]), sound=False)

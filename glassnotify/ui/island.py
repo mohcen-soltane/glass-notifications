@@ -2,14 +2,15 @@
 from ..config import save
 from ..focus import pointer_state
 from ..media import GLYPH, Media, cover_and_theme, fmt_time
-from ..optics import LENS, refract, region_backdrop, rounded
+from ..optics import LENS, WORKER, capture, make_glass, refract, rounded
 from ..system import busy_screen, icon_for, mouse_down, open_app, reduced_motion
 from ..ui.common import AppIcon, GpuDot, STYLE, T, icon_font, paint_flow, paint_glow, paint_layers, pick_screen
 import ctypes
+import logging
 import math
 import time
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QPainter, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QMenu, QWidget
 
 
@@ -17,6 +18,8 @@ class Island(QWidget):
     """Dynamic Island: a glass pill at the top (or bottom) of a monitor that follows whatever is playing.
     Small while you work, expands when you rest the mouse on it or the song changes."""
     COMPACT, EXPANDED, PAD = (250.0, 40.0), (440.0, 168.0), 34
+    SPRING = (450.0, 32.0)  # stiffness, damping: ~0.3 s, a ~2 % overshoot
+    FADE = 0.07  # s, time constant of fading in and out
 
     def __init__(self, cfg, media, open_settings=None):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
@@ -26,15 +29,24 @@ class Island(QWidget):
         self.setFixedSize(round(self.EXPANDED[0]) + 2 * self.PAD, round(self.EXPANDED[1]) + 2 * self.PAD)
         self.w, self.h, self.vw, self.vh, self.alpha = self.COMPACT[0] * 0.4, self.COMPACT[1] * 0.7, 0.0, 0.0, 0.0
         self.state, self.key, self.cover, self.theme, self.last_playing = None, None, None, {}, 0.0
-        self.armed, self.hovered, self.rest_since, self.peek_until, self.phase = False, False, None, 0.0, 0.0
-        self.bg, self.fingerprint, self.glass, self.private, self.frames = None, None, None, False, 0
+        self.armed, self.hovered, self.rest_since, self.rest_at, self.peek_until = False, False, None, None, 0.0
+        self.phase, self.frames, self.last_tick = 0.0, 0, time.monotonic()
+        self.bg, self.fingerprint, self.glass, self.private = None, None, None, False
+        self.bg_job = self.glass_job = None  # blur / refraction running on the worker
+        self.generation = 0  # bumped whenever the backdrop changes: glass made from an older one is dropped
         self.seeking, self.rects, self.screen_, self.icons = None, {}, None, {}
         self.font_icons = icon_font()
         self.setCursor(Qt.PointingHandCursor)
         self.setAccessibleName("Now playing")
         if cfg["live_glass"]:
             GpuDot(self)
-        self.timer = QTimer(self, interval=33, timeout=self.tick)
+            self.setGeometry(-30000, -30000, self.width(), self.height())  # create its GPU surface now, off-screen,
+            self.setWindowOpacity(0)                                     # so its first appearance doesn't stall
+            self.show()
+            self.private = bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11))
+            self.hide()
+            self.setWindowOpacity(1)
+        self.timer = QTimer(self, interval=250, timeout=self.tick)  # 4x a second while hidden, faster when shown
         self.timer.start()
 
     # --- placement and state
@@ -48,9 +60,26 @@ class Island(QWidget):
         screen = pick_screen(self.cfg, "island_monitor")
         g = screen.availableGeometry()
         y = g.top() + 8 - self.PAD if self.cfg["island_position"] == "top" else g.bottom() + 1 - 8 - self.height() + self.PAD
-        self.move(g.center().x() - self.width() // 2, y)
-        if screen is not self.screen_:
-            self.screen_, self.bg, self.fingerprint = screen, None, None
+        where = QPoint(g.center().x() - self.width() // 2, y)
+        if screen is not self.screen_ or where != self.pos():
+            self.move(where)
+            self.screen_ = screen
+            self.forget_backdrop()
+
+    def forget_backdrop(self):
+        """Whatever was behind the island no longer applies (it moved, hid, or the settings changed)."""
+        self.bg = self.glass = self.fingerprint = None
+        self.generation += 1
+        for job in (self.bg_job, self.glass_job):
+            if job is not None:
+                job.cancel()
+        self.bg_job = self.glass_job = None
+
+    def screen_removed(self, screen):
+        if screen is self.screen_:
+            self.screen_ = None
+            if self.isVisible():
+                self.place()
 
     def wanted(self, state, now):
         if not (self.cfg["island"] and state and (state["title"] or state["artist"])):
@@ -63,7 +92,10 @@ class Island(QWidget):
         return self.cfg["island_paused"] and now - self.last_playing < 300  # paused: stay a while, then step aside
 
     def tick(self):
-        now, dt = time.time(), 0.033
+        mono = time.monotonic()
+        dt = min(0.25, max(0.0, mono - self.last_tick))  # real time since last frame: slow frames don't slow it
+        self.last_tick = mono
+        now = time.time()
         state = self.media.state
         visible = self.wanted(state, now)
         if state and state["key"] != self.key:  # new song
@@ -71,92 +103,120 @@ class Island(QWidget):
             self.key = state["key"]
             if peek:
                 self.peek_until = now + 3.5
-        if state:
+        if visible and state:
             self.cover, theme = cover_and_theme(state)
             self.theme = theme if self.cfg["media_theme"] else {}
         self.state = state or self.state
         if visible and not self.isVisible():
             self.place()
+            self.forget_backdrop()
+            self.last_tick, dt = mono, 0.0
             self.show()
-            if self.cfg["live_glass"]:
-                self.private = bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11))
             self.set_click_through(True)
+            self.timer.setInterval(16)
         if not self.isVisible():
             return
-        if self.frames % 30 == 0:
-            self.place()  # follows monitor changes from the settings
+        if self.frames % 60 == 0:
+            self.place()  # follows monitor and position changes from the settings
 
         # mouse: same rules as banners (rest on it before it reacts), then expand
         mouse = QCursor.pos()
         pill = self.pill().translated(self.pos())
         inside = pill.contains(QPointF(mouse))
-        pressed = mouse_down() and self.seeking is None
-        mono = time.monotonic()
+        down = mouse_down()
+        held = down and self.armed and inside  # a press that started on the armed island keeps it armed
+        pressed = down and not held and self.seeking is None
+        drifted = self.rest_at is not None and (abs(mouse.x() - self.rest_at.x()) > 4 or abs(mouse.y() - self.rest_at.y()) > 4)
         if not inside or pressed:
-            self.rest_since = mono if inside else None
-        elif self.rest_since is None:
-            self.rest_since = mono
+            self.rest_since, self.rest_at = (mono, mouse) if inside else (None, None)
+        elif self.rest_since is None or (drifted and not self.armed):
+            self.rest_since, self.rest_at = mono, mouse
         rested = (mono - self.rest_since) * 1000 if self.rest_since is not None else 0
         armed, hovered, _ = pointer_state(True, inside, pressed, rested, self.cfg["arm_ms"])
-        armed = armed or self.seeking is not None
+        armed = armed or held or self.seeking is not None
         if armed != self.armed:
             self.armed = armed
             self.set_click_through(not armed)
-        self.hovered = hovered or self.seeking is not None
+        self.hovered = hovered or held or self.seeking is not None
 
         expanded = visible and (self.hovered or now < self.peek_until)
         target = self.EXPANDED if expanded else self.COMPACT if visible else (self.COMPACT[0] * 0.4, self.COMPACT[1] * 0.7)
-        if reduced_motion():
-            self.w, self.h = target
-        else:  # quickLiquid's spring: overshoots a little, then settles, like the island on an iPhone
+        motion = not reduced_motion()
+        if not motion:
+            self.w, self.h, self.vw, self.vh = target[0], target[1], 0.0, 0.0
+        else:  # a damped spring, stepped in small slices of real time so it behaves the same at any frame rate
+            k, c = self.SPRING
             for attr, vel, goal in (("w", "vw", target[0]), ("h", "vh", target[1])):
-                x, v = getattr(self, attr), getattr(self, vel)
-                for _ in range(2):  # two half-steps per frame keep the spring stable
-                    a = -300 * (x - goal) - 22 * v
-                    v += a * dt / 2
-                    x += v * dt / 2
+                x, v, left = getattr(self, attr), getattr(self, vel), dt
+                while left > 1e-6:
+                    step = min(left, 0.004)
+                    v += (-k * (x - goal) - c * v) * step
+                    x += v * step
+                    left -= step
+                if abs(x - goal) < 0.3 and abs(v) < 2:  # settled: snap, so it stops repainting
+                    x, v = goal, 0.0
                 setattr(self, attr, x)
                 setattr(self, vel, v)
-        self.alpha += ((1.0 if visible else 0.0) - self.alpha) * (1 if reduced_motion() else 0.22)
+        goal_alpha = 1.0 if visible else 0.0
+        self.alpha = goal_alpha if not motion else goal_alpha + (self.alpha - goal_alpha) * math.exp(-dt / self.FADE)
         if not visible and self.alpha < 0.02:
             self.hide()
-            self.bg = self.glass = None
+            self.forget_backdrop()
+            self.timer.setInterval(250)
             return
-        self.phase += dt
+        if motion:
+            self.phase += dt
         self.frames += 1
-        settled = abs(self.vw) + abs(self.vh) < 4
-        if self.bg is None or (self.private and settled and self.frames % 8 == 0):
-            self.refresh_backdrop()
-        if settled and self.bg is not None and (self.glass is None or self.glass[0] != (round(self.w), round(self.h))):
-            self.glass = ((round(self.w), round(self.h)), self.bent())
-        self.update()
+        settled = self.vw == 0 and self.vh == 0
+        self.timer.setInterval(16 if not settled or abs(self.alpha - goal_alpha) > 0.01 else 33)
+        self.glass_work(settled)
+        if not settled or self.state["playing"] or self.hovered or abs(self.alpha - goal_alpha) > 0.01:
+            self.update()  # nothing moves on a settled, paused island: no repaint needed
+
+    def glass_work(self, settled):
+        """Backdrop and bent glass, both made on the worker thread; picked up here when ready."""
+        if self.bg_job is not None and self.bg_job.done():
+            job, self.bg_job = self.bg_job, None
+            try:
+                self.bg, self.glass = job.result()[1], None
+                self.generation += 1
+            except Exception:
+                logging.exception("island backdrop failed")
+        if self.glass_job is not None and self.glass_job.done():
+            job, self.glass_job = self.glass_job, None
+            try:
+                generation, size, image = job.result()
+                if generation == self.generation:  # made from the backdrop we still have
+                    self.glass = (size, QPixmap.fromImage(image))
+                    self.update()
+            except Exception:
+                logging.exception("island glass failed")
+        if self.screen_ is None or self.bg_job is not None:
+            return
+        if self.bg is None or (self.private and settled and self.frames % 12 == 0):
+            if self.bg is None or self.private:  # without capture exclusion, a fresh grab would include the island
+                area = QRect(self.x() + self.PAD, self.y() + self.PAD, round(self.EXPANDED[0]), round(self.EXPANDED[1]))
+                raw, self.fingerprint = capture(self.screen_, area.x(), area.y(), area.width(), area.height(),
+                                                self.cfg["blur"], None if self.bg is None else self.fingerprint)
+                if raw is not None:
+                    self.bg_job = WORKER.submit(make_glass, raw, {}, False)
+        size = (round(self.w), round(self.h))
+        if settled and self.bg is not None and self.glass_job is None and (self.glass is None or self.glass[0] != size):
+            pill = self.pill()
+            look = {**self.cfg, **self.theme, "corner_radius": min(pill.height() / 2, 38)}
+            crop, generation = self.crop(pill), self.generation
+            self.glass_job = WORKER.submit(lambda: (generation, size, refract(crop, pill.width(), pill.height(), look)))
 
     def set_click_through(self, on):
         hwnd = int(self.winId())
         ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
         ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex | 0x20 if on else ex & ~0x20)
 
-    def refresh_backdrop(self):
-        if self.screen_ is None:
-            return
-        if not self.private and self.bg is not None:
-            return  # captures would include the island itself: keep the first one
-        area = QRect(self.x() + self.PAD, self.y() + self.PAD, round(self.EXPANDED[0]), round(self.EXPANDED[1]))
-        fresh, self.fingerprint = region_backdrop(self.screen_, area.x(), area.y(), area.width(), area.height(),
-                                                  self.cfg["blur"], self.fingerprint)
-        if fresh is not None:
-            self.bg, self.glass = fresh, None
-
     def crop(self, pill):
         """Blurred backdrop behind the pill (plus LENS px around it), from the backdrop of the whole island area."""
         k = self.bg.width() / (self.EXPANDED[0] + 2 * LENS)
         return self.bg.copy(QRect(round((pill.x() - self.PAD) * k), round((pill.y() - self.PAD) * k),
                                   round((pill.width() + 2 * LENS) * k), round((pill.height() + 2 * LENS) * k)))
-
-    def bent(self):
-        pill = self.pill()
-        look = {**self.cfg, **self.theme, "corner_radius": min(pill.height() / 2, 38)}
-        return QPixmap.fromImage(refract(self.crop(pill), pill.width(), pill.height(), look))
 
     # --- drawing
     def paintEvent(self, _):
@@ -177,7 +237,8 @@ class Island(QWidget):
         elif self.bg is not None:  # moving: plain frosted glass, bent again once it settles
             crop = self.crop(pill)
             k = crop.width() / (pill.width() + 2 * LENS)
-            p.drawPixmap(pill, crop, QRectF(LENS * k, LENS * k, pill.width() * k, pill.height() * k))
+            source = QRectF(LENS * k, LENS * k, pill.width() * k, pill.height() * k)
+            p.drawImage(pill, crop, source) if isinstance(crop, QImage) else p.drawPixmap(pill, crop, source)
         p.restore()
         paint_flow(p, pill, r, self.theme, self.phase, 0.8 if playing else 0.4)
         paint_layers(p, pill, r, {**look, "tint_opacity": max(look["tint_opacity"], 45)}, 115, boost=0.03 if self.hovered else 0)
