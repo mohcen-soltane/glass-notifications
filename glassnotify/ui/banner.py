@@ -26,7 +26,6 @@ ENTER = dict(stiffness=380, damping=28)  # ~0.36 s, ~4 % overshoot
 RESTACK = dict(stiffness=520, damping=42)  # ~0.25 s, settles without wobble
 ENTER_DROP, EXIT_DROP = 24, 16  # px a banner slides in from / out to
 FADE_IN_MS, FADE_OUT_MS, SEE_THROUGH_MS = 120, 140, 100
-REST_JITTER = 4  # px the mouse may drift while "resting" on a banner
 
 
 class Glass(QWidget):
@@ -322,11 +321,9 @@ class Glass(QWidget):
         pressed = mouse_down()
         now = time.monotonic()
         held = pressed and self.armed and inside  # a press that started on the armed banner keeps it armed
-        drifted = self.rest_at is not None and (abs(mouse.x() - self.rest_at.x()) > REST_JITTER
-                                                or abs(mouse.y() - self.rest_at.y()) > REST_JITTER)
         if not inside or (pressed and not held):
             self.rest_since, self.rest_at = (now, mouse) if inside else (None, None)
-        elif self.rest_since is None or (drifted and not self.armed):  # still moving across it: not resting yet
+        elif self.rest_since is None:  # time on the banner counts even while the hand moves: real hands never stop
             self.rest_since, self.rest_at = now, mouse
         rested = (now - self.rest_since) * 1000 if self.rest_since is not None else 0
         armed, hovered, see_through = pointer_state(self.shield, inside, pressed and not held, rested, self.cfg["arm_ms"])

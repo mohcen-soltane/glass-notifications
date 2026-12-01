@@ -126,10 +126,9 @@ class Island(QWidget):
         down = mouse_down()
         held = down and self.armed and inside  # a press that started on the armed island keeps it armed
         pressed = down and not held and self.seeking is None
-        drifted = self.rest_at is not None and (abs(mouse.x() - self.rest_at.x()) > 4 or abs(mouse.y() - self.rest_at.y()) > 4)
         if not inside or pressed:
             self.rest_since, self.rest_at = (mono, mouse) if inside else (None, None)
-        elif self.rest_since is None or (drifted and not self.armed):
+        elif self.rest_since is None:  # time on it counts even while the hand moves
             self.rest_since, self.rest_at = mono, mouse
         rested = (mono - self.rest_since) * 1000 if self.rest_since is not None else 0
         armed, hovered, _ = pointer_state(True, inside, pressed, rested, self.cfg["arm_ms"])

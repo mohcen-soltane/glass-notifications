@@ -108,6 +108,13 @@ check("resting on it: usable", win.armed and not win.see_through)
 pointer.__setitem__(0, home)
 wait(0.2)
 check("mouse left: click-through again", not win.armed)
+start = win.mapToGlobal(QPoint(G.SHADOW + 20, G.SHADOW + h // 2))
+for i in range(30):  # a real hand never holds still: drift 3 px every 30 ms while on the banner
+    pointer.__setitem__(0, start + QPoint(3 * i, (i % 3) - 1))
+    wait(0.03)
+check("a moving hand on it still makes it usable (and shows the close button)", win.armed and win.close.isVisible())
+pointer.__setitem__(0, home)
+wait(0.2)
 check("live glass", pop.live is True and win.glass is not None)
 
 # --- v4: one banner per chat, progress updates in place, song banners keep their controls
