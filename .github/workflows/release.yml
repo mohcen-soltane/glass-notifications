@@ -1,0 +1,46 @@
+# Push a tag like v4.0.1 (matching VERSION in notify.py) and this builds the installer and publishes the release.
+# Installed copies find it within 6 hours and offer to update.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Tag matches the app's version
+        shell: python
+        run: |
+          import os, re
+          version = re.search(r'^VERSION = "(.+)"', open("notify.py", encoding="utf-8").read(), re.M).group(1)
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          assert tag == version, f"tag v{tag} but notify.py says {version}"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          choco install innosetup -y --no-progress
+
+      - name: Build (the app runs its own self-check first)
+        env:
+          NOTES: ${{ github.event.head_commit.message || 'New release' }}  # via env, never pasted into the script
+        run: python build.py --notes "$((($env:NOTES -split "`n")[0]))"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/GlassNotifications-Setup-*.exe
+            dist/latest.json
+          generate_release_notes: true
